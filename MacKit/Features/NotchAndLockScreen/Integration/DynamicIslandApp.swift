@@ -44,7 +44,7 @@ class AtollAppDelegate: NSObject, NSApplicationDelegate {
     var windows: [NSScreen: NSWindow] = [:]
     var viewModels: [NSScreen: DynamicIslandViewModel] = [:]
     var window: NSWindow?
-    let vm: DynamicIslandViewModel = .init()
+    private(set) var vm: DynamicIslandViewModel = .init()
     @ObservedObject var coordinator = DynamicIslandViewCoordinator.shared
     var whatsNewWindow: NSWindow?
     var timer: Timer?
@@ -317,6 +317,7 @@ class AtollAppDelegate: NSObject, NSApplicationDelegate {
             //.moveToSky()
         )
 
+        positionWindow(window, on: screen)
         window.orderFrontRegardless()
         // Pin above every space (fullscreen included) only for "Never hide"; the
         // hide options leave the window on the collectionBehavior path so
@@ -600,22 +601,7 @@ class AtollAppDelegate: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(
             forName: Notification.Name.showOnAllDisplaysChanged, object: nil, queue: nil
         ) { [weak self] _ in
-            guard let self = self else { return }
-            self.coordinator.suppressHoverOpen(for: 1)
-            self.vm.closeForLockScreen()
-            self.viewModels.values.forEach { $0.closeForLockScreen() }
-            self.cleanupWindows(shouldInvert: true)
-
-            if !Defaults[.showOnAllDisplays] {
-                let viewModel = self.vm
-                let window = self.createDynamicIslandWindow(
-                    for: NSScreen.main ?? NSScreen.screens.first!, with: viewModel)
-                self.window = window
-                self.adjustWindowPosition(changeAlpha: true)
-            } else {
-                self.adjustWindowPosition()
-            }
-
+            self?.switchDisplayMode()
         }
 
         DistributedNotificationCenter.default().addObserver(
@@ -707,7 +693,55 @@ class AtollAppDelegate: NSObject, NSApplicationDelegate {
         syncNotchSpaceMembership()
     }
 
+    private var singleDisplayTarget: NSScreen? {
+        NSScreen.screens.first { $0.localizedName == coordinator.preferredScreen }
+            ?? (Defaults[.automaticallySwitchDisplay] ? NSScreen.main : nil)
+    }
+
+    /// Transfer the live window and its model without tearing down SwiftUI or its Space.
+    private func switchDisplayMode() {
+        var retainedSingleWindow = false
+        if Defaults[.showOnAllDisplays] {
+            if let window, window.isVisible, window.alphaValue >= 0.01,
+                let screen = NSScreen.screens.first(where: { $0.localizedName == vm.screen }) {
+                windows[screen] = window
+                viewModels[screen] = vm
+                self.window = nil
+            } else {
+                cleanupWindows(shouldInvert: true)
+            }
+        } else {
+            if let screen = singleDisplayTarget,
+                let retainedWindow = windows[screen], retainedWindow.isVisible, retainedWindow.alphaValue >= 0.01,
+                let retainedModel = viewModels[screen] {
+                windows.removeValue(forKey: screen)
+                viewModels.removeValue(forKey: screen)
+                window = retainedWindow
+                vm = retainedModel
+                coordinator.selectedScreen = screen.localizedName
+                retainedSingleWindow = true
+            } else if !viewModels.isEmpty {
+                vm = DynamicIslandViewModel()
+            }
+
+            cleanupWindows(shouldInvert: true)
+            LockScreenLiveActivityWindowManager.shared.configure(viewModel: vm)
+            LockScreenManager.shared.configure(viewModel: vm)
+        }
+
+        if Defaults[.notchEnabled], !windowsHiddenForLock, !LockScreenManager.shared.isLocked {
+            if Defaults[.showOnAllDisplays] || !retainedSingleWindow {
+                updateDisplayWindows(changeAlpha: false, keepExistingWindowsInPlace: true)
+            }
+            syncNotchSpaceMembership()
+        }
+    }
+
     @objc func adjustWindowPosition(changeAlpha: Bool = false) {
+        updateDisplayWindows(changeAlpha: changeAlpha)
+    }
+
+    private func updateDisplayWindows(changeAlpha: Bool, keepExistingWindowsInPlace: Bool = false) {
         guard Defaults[.notchEnabled] else {
             applyNotchEnabled(false)
             return
@@ -726,6 +760,7 @@ class AtollAppDelegate: NSObject, NSApplicationDelegate {
             }
 
             for screen in currentScreens {
+                if keepExistingWindowsInPlace, windows[screen] != nil { continue }
                 if windows[screen] == nil {
                     let viewModel = DynamicIslandViewModel(screen: screen.localizedName)
                     let window = createDynamicIslandWindow(for: screen, with: viewModel)
@@ -743,22 +778,11 @@ class AtollAppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         } else {
-            let selectedScreen: NSScreen
-
-            if let preferredScreen = NSScreen.screens.first(where: {
-                $0.localizedName == coordinator.preferredScreen
-            }) {
-                coordinator.selectedScreen = coordinator.preferredScreen
-                selectedScreen = preferredScreen
-            } else if Defaults[.automaticallySwitchDisplay], let mainScreen = NSScreen.main {
-                coordinator.selectedScreen = mainScreen.localizedName
-                selectedScreen = mainScreen
-            } else {
-                if let window = window {
-                    window.alphaValue = 0
-                }
+            guard let selectedScreen = singleDisplayTarget else {
+                window?.alphaValue = 0
                 return
             }
+            coordinator.selectedScreen = selectedScreen.localizedName
 
             vm.screen = selectedScreen.localizedName
             vm.notchSize = getClosedNotchSize(screen: selectedScreen.localizedName)

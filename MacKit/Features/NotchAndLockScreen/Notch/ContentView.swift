@@ -75,7 +75,7 @@ struct ContentView: View {
     @Default(.showLyricsBelowBuiltinNotch) private var persistentIslandLyricsOnly
     @Default(.hideNonNotchUntilHover) private var hideExternalUntilHover
     @State private var onlyBuiltinDisplay = BuiltinLyricAvailability.hasOnlyBuiltinDisplay
-    @State private var fullscreenMediaChecks: Set<MediaWindowCheck> = []
+    @State private var fullscreenMediaOnScreen: MediaWindowCheck?
     @Default(.showOnAllDisplays) var showOnAllDisplays
     private let lowBatteryHUDStyle = NotchConfiguration.lowBatteryHUDStyle
     private let fullBatteryHUDStyle = NotchConfiguration.fullBatteryHUDStyle
@@ -203,34 +203,28 @@ struct ContentView: View {
         return MediaWindowCheck(bundleIdentifier: bundleID, screenName: screenName)
     }
 
-    private var fullscreenChecksToMonitor: [MediaWindowCheck] {
-        var checks: [MediaWindowCheck] = []
-        if vm.notchState == .closed,
-            (coordinator.musicLiveActivityEnabled && closedMusicContentEnabled) || lyricsPlaybackVisible,
-            let current = mediaWindowCheck(on: currentScreenName) {
-            checks.append(current)
-        }
-        if let builtinLyricFallbackCheck {
-            checks.append(builtinLyricFallbackCheck)
-        }
-        return checks
+    private var fullscreenCheckToMonitor: MediaWindowCheck? {
+        guard vm.notchState == .closed,
+            (coordinator.musicLiveActivityEnabled && closedMusicContentEnabled) || lyricsPlaybackVisible
+        else { return nil }
+        return mediaWindowCheck(on: currentScreenName)
     }
 
     private var hideFullscreenMedia: Bool {
-        guard let check = mediaWindowCheck(on: currentScreenName) else { return false }
-        return fullscreenMediaChecks.contains(check)
+        guard let check = fullscreenCheckToMonitor else { return false }
+        return fullscreenMediaOnScreen == check
     }
 
-    private func monitorFullscreenMedia(_ checks: [MediaWindowCheck]) async {
+    private func monitorFullscreenMedia(_ check: MediaWindowCheck?) async {
         guard !Task.isCancelled else { return }
-        if checks.isEmpty {
-            fullscreenMediaChecks = []
+        guard let check else {
+            fullscreenMediaOnScreen = nil
             return
         }
 
         while !Task.isCancelled {
-            let fullscreen = Set(checks.filter(playerFillsDisplay))
-            if fullscreenMediaChecks != fullscreen { fullscreenMediaChecks = fullscreen }
+            let fullscreen = playerFillsDisplay(check) ? check : nil
+            if fullscreenMediaOnScreen != fullscreen { fullscreenMediaOnScreen = fullscreen }
             do { try await Task.sleep(for: .milliseconds(700)) } catch { return }
         }
     }
@@ -395,18 +389,6 @@ struct ContentView: View {
         return CGDisplayIsBuiltin(number.uint32Value) != 0
     }
 
-    private var builtinLyricFallbackCheck: MediaWindowCheck? {
-        guard !showOnAllDisplays, !isBuiltinScreen, routeLyricsToBuiltin, lyricsPlaybackVisible,
-            Defaults[.notchEnabled],
-            let screen = NSScreen.screens.first(where: { screen in
-                guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
-                else { return false }
-                return CGDisplayIsBuiltin(id.uint32Value) != 0
-            })
-        else { return nil }
-        return mediaWindowCheck(on: screen.localizedName)
-    }
-
     private var isNonNotchScreen: Bool {
         guard let screen = NSScreen.screens.first(where: { $0.localizedName == currentScreenName }) else {
             return true
@@ -517,7 +499,11 @@ struct ContentView: View {
 
     private var mainLayoutBase: some View {
         NotchLayout()
-            .background(NotchScrollGesture(onHorizontalDrag: { translation in
+            .background(NotchScrollGesture(acceptsScrollAt: { window, point in
+                guard vm.notchState == .closed, let panel = window as? DynamicIslandWindow else { return false }
+                return panel.containsInteractionPoint(point, exitPadding: 1)
+                    || (shouldUseHiddenEdgeHoverPolling && hiddenHoverActivationContainsMouse(point))
+            }, onHorizontalDrag: { translation in
                 guard vm.notchState == .closed, !lockScreenManager.isLocked,
                     Defaults[.swipeToChangeTrack], Defaults[.showStandardMediaControls] else { return }
                 let offset = tanh(translation / 45) * min(12, closedActivitySlotGap * 0.8)
@@ -730,12 +716,9 @@ struct ContentView: View {
             _ in
             onlyBuiltinDisplay = BuiltinLyricAvailability.hasOnlyBuiltinDisplay
         }
-        .task(id: fullscreenChecksToMonitor) { [fullscreenChecksToMonitor] in
-            await monitorFullscreenMedia(fullscreenChecksToMonitor)
+        .task(id: fullscreenCheckToMonitor) { [fullscreenCheckToMonitor] in
+            await monitorFullscreenMedia(fullscreenCheckToMonitor)
         }
-        .background(BuiltinLyricFallbackPresenter(
-            isVisible: builtinLyricFallbackCheck.map { !fullscreenMediaChecks.contains($0) } ?? false,
-            color: Color(nsColor: musicManager.avgColor)))
         .environmentObject(privacyManager)
         .background(dragDetector)
         .environmentObject(vm)

@@ -9,17 +9,20 @@ enum NotchSwipeDirection {
 
 /// Observes trackpad scrolling only while the pointer is inside this view.
 struct NotchScrollGesture: NSViewRepresentable {
+    var acceptsScrollAt: ((NSWindow, NSPoint) -> Bool)? = nil
     var onHorizontalDrag: ((CGFloat) -> Void)? = nil
     var onSwipe: (NotchSwipeDirection) -> Bool
 
     func makeNSView(context: Context) -> GestureView {
         let view = GestureView()
+        view.acceptsScrollAt = acceptsScrollAt
         view.onHorizontalDrag = onHorizontalDrag
         view.onSwipe = onSwipe
         return view
     }
 
     func updateNSView(_ nsView: GestureView, context: Context) {
+        nsView.acceptsScrollAt = acceptsScrollAt
         nsView.onHorizontalDrag = onHorizontalDrag
         nsView.onSwipe = onSwipe
     }
@@ -29,6 +32,7 @@ struct NotchScrollGesture: NSViewRepresentable {
     }
 
     final class GestureView: NSView {
+        var acceptsScrollAt: ((NSWindow, NSPoint) -> Bool)?
         var onHorizontalDrag: ((CGFloat) -> Void)?
         var onSwipe: ((NotchSwipeDirection) -> Bool)?
         private var localMonitor: Any?
@@ -64,6 +68,12 @@ struct NotchScrollGesture: NSViewRepresentable {
             fired = false
         }
 
+        private func containsScrollLocation(in window: NSWindow) -> Bool {
+            let point = NSEvent.mouseLocation
+            if let acceptsScrollAt { return acceptsScrollAt(window, point) }
+            return window.convertToScreen(convert(bounds, to: nil)).contains(point)
+        }
+
         @discardableResult
         private func handle(_ event: NSEvent) -> Bool {
             if event.phase.contains(.cancelled) || !event.momentumPhase.isEmpty {
@@ -76,7 +86,7 @@ struct NotchScrollGesture: NSViewRepresentable {
             }
             guard event.hasPreciseScrollingDeltas, event.momentumPhase.isEmpty,
                   let window, window.isVisible, window.alphaValue > 0,
-                  window.convertToScreen(convert(bounds, to: nil)).insetBy(dx: 0, dy: -1).contains(NSEvent.mouseLocation)
+                  containsScrollLocation(in: window)
             else {
                 delta = .zero
                 horizontalPeak = 0
@@ -114,7 +124,12 @@ struct NotchScrollGesture: NSViewRepresentable {
                     }
                 }
             }
+            // Some trackpads deliver the last increment in the end event.
+            if !fired, delta.y >= 30, delta.y > abs(delta.x) * 1.3 {
+                fired = onSwipe?(.down) == true
+            }
             if event.phase.contains(.ended) {
+                let didExpand = fired
                 let shouldChangeTrack = !fired && !horizontalCancelled
                     && abs(delta.x) >= 30 && abs(delta.x) > abs(delta.y) * 1.3
                 let direction: NotchSwipeDirection = delta.x < 0 ? .left : .right
@@ -123,13 +138,11 @@ struct NotchScrollGesture: NSViewRepresentable {
                 horizontalCancelled = false
                 fired = false
                 onHorizontalDrag?(0)
-                return shouldChangeTrack ? (onSwipe?(direction) ?? false) : false
+                return didExpand || (shouldChangeTrack && onSwipe?(direction) == true)
             }
 
             onHorizontalDrag?(abs(delta.x) > abs(delta.y) * 1.3 ? delta.x : 0)
-            guard !fired, delta.y >= 30, delta.y > abs(delta.x) * 1.3 else { return false }
-            fired = true
-            return onSwipe?(.down) ?? false
+            return fired
         }
     }
 }

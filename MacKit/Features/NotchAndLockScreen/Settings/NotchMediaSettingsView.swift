@@ -14,7 +14,7 @@ struct NotchMediaSettingsView: View {
                 Defaults.Toggle(key: .showStandardMediaControls) { Text("启用媒体控制") }
                 Defaults.Toggle(key: .autoHideInactiveNotchMediaPlayer) { Text("自动隐藏未播放媒体的面板") }
                 Defaults.Toggle(key: .showLyricsBelowBuiltinNotch) {
-                    SettingsDescription(title: "只在常驻灵动刘海显示歌词", subtitle: "开启时优先在外接屏常驻刘海显示，否则显示内建屏横幅；关闭时所有灵动刘海均显示。")
+                    SettingsDescription(title: "只在常驻灵动刘海显示歌词", subtitle: "开启时优先在外接屏常驻刘海显示，否则在已启用的内建屏刘海显示横幅；关闭时所有灵动刘海均显示。")
                 }
                 CompactSettingsSlider(
                     value: Binding(
