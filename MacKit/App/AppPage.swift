@@ -5,6 +5,7 @@ enum AppPage: String, CaseIterable, Identifiable {
     case permissions = "权限管理"
     case about = "关于 MacKit"
     case cleaning = "清洁模式"
+    case bongoClicker = "Bongo Cat 连点器"
     case finder = "访达剪切"
     case atoll = "灵动刘海"
     case lockScreen = "锁屏组件"
@@ -56,6 +57,7 @@ enum AppPage: String, CaseIterable, Identifiable {
         case .about, .licenses: "info.circle.fill"
         case .wallpaper: "play.rectangle"
         case .cleaning: "sparkles"
+        case .bongoClicker: "pawprint.fill"
         case .finder: "scissors"
         case .windowSwitcher: "rectangle.on.rectangle"
         }
@@ -69,6 +71,7 @@ enum AppPage: String, CaseIterable, Identifiable {
         case .about, .licenses: .blue
         case .wallpaper: .mint
         case .cleaning: .teal
+        case .bongoClicker: .orange
         case .finder: .blue
         case .windowSwitcher: .purple
         }

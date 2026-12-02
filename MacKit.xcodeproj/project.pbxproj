@@ -379,6 +379,8 @@
 				<string>8DDFBE61AD1BB926D2D2D034</string>
 				<string>A2D94F4F0976D8FF9DFCA3A5</string>
 				<string>93F8A5522E9DEE90667D1ECD</string>
+				<string>BC01AF88B3D8F8E8FDDE89A2</string>
+				<string>837B2D12290FF1E32C26DFC1</string>
 				<string>28CE274E6D701F5AC94967D2</string>
 				<string>EE68640DE70EA7B85CD04E8B</string>
 				<string>12692680E9434B0438831B82</string>
@@ -1177,6 +1179,74 @@
 			<key>fileRef</key>
 			<string>64D8EC7ABFD4D094B30B4CAE</string>
 		</dict>
+		<key>177160AFB2B257BFC44608AE</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXFileReference</string>
+			<key>lastKnownFileType</key>
+			<string>sourcecode.swift</string>
+			<key>path</key>
+			<string>MacKit/Features/BongoClicker/BongoClickerService.swift</string>
+			<key>sourceTree</key>
+			<string>SOURCE_ROOT</string>
+		</dict>
+		<key>08654E36770DEF9BB6540FA1</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXGroup</string>
+			<key>name</key>
+			<string>BongoClicker</string>
+			<key>children</key>
+			<array>
+				<string>177160AFB2B257BFC44608AE</string>
+				<string>D64F971CAFC8A0AAB7093482</string>
+			</array>
+			<key>sourceTree</key>
+			<string>&lt;group&gt;</string>
+		</dict>
+		<key>1FC816C1FE412CB4A43F47DC</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXGroup</string>
+			<key>name</key>
+			<string>Features</string>
+			<key>children</key>
+			<array>
+				<string>08654E36770DEF9BB6540FA1</string>
+				<string>895A0885F4E23C4AE81DE5BD</string>
+				<string>0BE560485F8169D57A37B49C</string>
+				<string>1D33AA19A436C6070F2F9ED1</string>
+				<string>16E249459D04276BA9D4FCC6</string>
+				<string>DF01AD5DD4C51E05151FA780</string>
+			</array>
+			<key>sourceTree</key>
+			<string>&lt;group&gt;</string>
+		</dict>
+		<key>BC01AF88B3D8F8E8FDDE89A2</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXBuildFile</string>
+			<key>fileRef</key>
+			<string>177160AFB2B257BFC44608AE</string>
+		</dict>
+		<key>D64F971CAFC8A0AAB7093482</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXFileReference</string>
+			<key>lastKnownFileType</key>
+			<string>sourcecode.swift</string>
+			<key>path</key>
+			<string>MacKit/Features/BongoClicker/BongoClickerView.swift</string>
+			<key>sourceTree</key>
+			<string>SOURCE_ROOT</string>
+		</dict>
+		<key>837B2D12290FF1E32C26DFC1</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXBuildFile</string>
+			<key>fileRef</key>
+			<string>D64F971CAFC8A0AAB7093482</string>
+		</dict>
 		<key>7D8CC133DC6508F681EA435F</key>
 		<dict>
 			<key>isa</key>
@@ -1199,23 +1269,6 @@
 				<string>7D8CC133DC6508F681EA435F</string>
 				<string>D2FE2E9C7F2278047E751CD0</string>
 				<string>404FE703F965D52300E124CC</string>
-			</array>
-			<key>sourceTree</key>
-			<string>&lt;group&gt;</string>
-		</dict>
-		<key>1FC816C1FE412CB4A43F47DC</key>
-		<dict>
-			<key>isa</key>
-			<string>PBXGroup</string>
-			<key>name</key>
-			<string>Features</string>
-			<key>children</key>
-			<array>
-				<string>895A0885F4E23C4AE81DE5BD</string>
-				<string>0BE560485F8169D57A37B49C</string>
-				<string>1D33AA19A436C6070F2F9ED1</string>
-				<string>16E249459D04276BA9D4FCC6</string>
-				<string>DF01AD5DD4C51E05151FA780</string>
 			</array>
 			<key>sourceTree</key>
 			<string>&lt;group&gt;</string>

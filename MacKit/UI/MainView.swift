@@ -3,7 +3,7 @@ import SwiftUI
 struct MainView: View {
     @Bindable var model: AppModel
     @State private var visitedPages: [AppPage] = [.about]
-    private let tools: [AppPage] = [.cleaning, .finder, .windowSwitcher, .wallpaper]
+    private let tools: [AppPage] = [.cleaning, .finder, .windowSwitcher, .wallpaper, .bongoClicker]
     private let applicationPages: [AppPage] = [.settings, .permissions]
 
     var body: some View {
@@ -75,6 +75,7 @@ struct MainView: View {
         case .about: AboutView(model: model)
         case .licenses: OpenSourceLicensesView()
         case .cleaning: CleaningView(model: model)
+        case .bongoClicker: BongoClickerView(model: model)
         case .finder: FinderCutView(service: model.finderCut)
         case .windowSwitcher:
             WindowSwitcherView(

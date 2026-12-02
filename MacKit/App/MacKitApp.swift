@@ -146,12 +146,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         guard let closedWindow = notification.object as? NSWindow, closedWindow === window else { return }
+        model.bongoClicker.stop()
         settingsWindowOpen = false
         updateDockVisibility()
     }
 
     func windowDidResize(_ notification: Notification) {
         if let window = notification.object as? NSWindow { positionWindowControls(window) }
+    }
+
+    func applicationDidChangeScreenParameters(_ notification: Notification) {
+        model.bongoClicker.stop()
     }
 
     private func positionWindowControls(_ window: NSWindow) {
@@ -198,8 +203,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
             item.button?.image = AppBrand.menuBarIcon
             let menu = NSMenu()
-            for page in [AppPage.cleaning, .finder, .windowSwitcher, .wallpaper, .atoll, .lockScreen, .settings, .permissions, .about] {
-                let entry = NSMenuItem(title: page.rawValue + "…", action: #selector(openPageFromMenu(_:)), keyEquivalent: "")
+            let pages: [AppPage] = [
+                AppPage.cleaning, .finder, .windowSwitcher, .wallpaper, .bongoClicker, .atoll, .lockScreen, .settings,
+                .permissions, .about,
+            ]
+            for page in pages {
+                let entry = NSMenuItem(
+                    title: page.rawValue + "…", action: #selector(openPageFromMenu(_:)), keyEquivalent: "")
                 entry.target = self
                 entry.representedObject = page.rawValue
                 menu.addItem(entry)
@@ -230,6 +240,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         NotchIntegration.shared.stop(notification)
         model.wallpaper.stop()
+        model.bongoClicker.stop()
         model.cleaning.onActivity = nil
         model.cleaning.stop()
         model.finderCut.stop()

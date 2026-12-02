@@ -40,6 +40,7 @@ final class AppModel {
     }
     let wallpaper = WallpaperService()
     let cleaning = CleaningService()
+    let bongoClicker = BongoClickerService()
     let finderCut = FinderCutService()
     let windowSwitcher = WindowSwitcherService()
     let missionControl = MissionControlService()
@@ -48,13 +49,14 @@ final class AppModel {
     var message: String?
 
     init() {
-        cleaning.onActivity = {
-            [weak finderCut, weak windowSwitcher, weak dockEnhancement, weak missionControl] active in
+        cleaning.onActivity = { [weak self] active in
+            guard let self else { return }
+            if active { self.bongoClicker.stop() }
             NotchIntegration.shared.setCleaning(active)
-            finderCut?.setSuspended(active)
-            windowSwitcher?.setSuspended(active)
-            missionControl?.setSuspended(active)
-            dockEnhancement?.setSuspended(active)
+            self.finderCut.setSuspended(active)
+            self.windowSwitcher.setSuspended(active)
+            self.missionControl.setSuspended(active)
+            self.dockEnhancement.setSuspended(active)
         }
         refreshLogin()
     }

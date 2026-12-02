@@ -5,7 +5,7 @@ struct PermissionsView: View {
     var body: some View {
         PageLayout {
             SettingsRows(title: "权限管理") {
-                SettingsRow(title: "辅助功能", subtitle: "用于锁定输入、识别访达焦点及处理剪切快捷键。") {
+                SettingsRow(title: "辅助功能", subtitle: "用于锁定输入、访达剪切和 Bongo Cat 连点。") {
                     StatusPill(
                         text: model.permissions.accessibility ? "已授权" : "未授权",
                         color: model.permissions.accessibility ? .green : .orange)
