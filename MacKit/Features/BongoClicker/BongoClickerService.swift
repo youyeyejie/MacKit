@@ -9,7 +9,8 @@ final class BongoClickerService {
         case idle, countdown(Int), clicking
     }
 
-    static let defaultInterval = "0.16"
+    static let intervalDefaultsKey = "bongoClicker.intervalSeconds"
+    static let defaultInterval = 0.16
     private static let intervalRange = 0.01...Double(Int32.max)
     private static let gameBundleID = "com.Irox-Games.BongoCat"
 
@@ -46,6 +47,12 @@ final class BongoClickerService {
             intervalRange.contains(seconds)
         else { return nil }
         return seconds
+    }
+
+    func startUsingSavedInterval() {
+        let saved = UserDefaults.standard.string(forKey: Self.intervalDefaultsKey) ?? ""
+        let interval = Self.interval(from: saved, decimalSeparator: nil) ?? Self.defaultInterval
+        start(intervalSeconds: interval)
     }
 
     func start(intervalSeconds: Double) {

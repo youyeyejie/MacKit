@@ -3,7 +3,8 @@ import SwiftUI
 struct BongoClickerView: View {
     let model: AppModel
     @Environment(\.locale) private var locale
-    @AppStorage("bongoClicker.intervalSeconds") private var savedInterval = BongoClickerService.defaultInterval
+    @AppStorage(BongoClickerService.intervalDefaultsKey) private var savedInterval = String(
+        BongoClickerService.defaultInterval)
     @State private var editedInterval: String?
     private var service: BongoClickerService { model.bongoClicker }
     private var interval: Double? {
@@ -23,7 +24,7 @@ struct BongoClickerView: View {
                             text: Binding(
                                 get: { editedInterval ?? savedInterval },
                                 set: { editedInterval = $0 }),
-                            prompt: Text(BongoClickerService.defaultInterval)
+                            prompt: Text(String(BongoClickerService.defaultInterval))
                         )
                         .onChange(of: editedInterval) { previous, current in
                             guard let current else { return }

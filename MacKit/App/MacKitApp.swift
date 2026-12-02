@@ -99,6 +99,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 model.page = model.permissions.accessibility ? .cleaning : .permissions
                 showWindow()
             }
+        case .bongo:
+            guard !model.cleaning.active else { return }
+            model.bongoClicker.startUsingSavedInterval()
+            if !model.bongoClicker.isActive {
+                model.page = .bongoClicker
+                showWindow()
+            }
         }
     }
 
