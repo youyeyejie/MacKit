@@ -6,7 +6,7 @@ import Observation
 @MainActor @Observable
 final class BongoClickerService {
     enum Phase: Equatable {
-        case idle, countdown(Int), clicking
+        case idle, waiting, clicking, finished
     }
 
     static let intervalDefaultsKey = "bongoClicker.intervalSeconds"
@@ -17,9 +17,11 @@ final class BongoClickerService {
     private(set) var phase: Phase = .idle
     private(set) var sentClicks = 0
     private(set) var message: String?
-    var isActive: Bool { phase != .idle }
-    @ObservationIgnored private var run: Task<Void, Never>?
+    var isActive: Bool { phase == .waiting || phase == .clicking }
+    var showsCapsule: Bool { phase != .idle }
+    @ObservationIgnored private var activityTask: Task<Void, Never>?
     @ObservationIgnored private var observers: [AnyCancellable] = []
+    @ObservationIgnored private weak var clickWindow: DynamicIslandWindow?
 
     init() {
         let center = NSWorkspace.shared.notificationCenter
@@ -57,6 +59,10 @@ final class BongoClickerService {
 
     func start(intervalSeconds: Double) {
         guard !isActive, Self.intervalRange.contains(intervalSeconds) else { return }
+        guard NotchIntegration.shared.canShowBongoClickRegion else {
+            message = "请先启用灵动刘海，并让它显示在屏幕上。"
+            return
+        }
         guard let game = NSRunningApplication.runningApplications(withBundleIdentifier: Self.gameBundleID).first else {
             message = "请先在 Steam 中启动 Bongo Cat。"
             return
@@ -69,56 +75,91 @@ final class BongoClickerService {
             message = "无法创建鼠标事件源。"
             return
         }
+        guard let initialPointer = CGEvent(source: nil)?.location else {
+            message = "无法读取鼠标位置。"
+            return
+        }
 
         let interval = Duration.seconds(intervalSeconds)
+        activityTask?.cancel()
         message = nil
         sentClicks = 0
-        phase = .countdown(3)
-        run = Task { [weak self] in
-            for remaining in [2, 1, 0] {
-                try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled else { return }
-                if remaining > 0 { self?.phase = .countdown(remaining) }
-            }
-            guard let target = CGEvent(source: nil)?.location else {
-                self?.stop(message: "无法读取鼠标位置。")
-                return
-            }
-            self?.phase = .clicking
+        phase = .waiting
+        activityTask = Task { [weak self] in
             let clock = ContinuousClock()
             var nextClick = clock.now
-            while !Task.isCancelled, self?.canContinue(at: target, game: game) == true {
+            var initialPosition: CGPoint? = initialPointer
+            while !Task.isCancelled, let self, let target = self.pointerLocation(game: game) {
                 let now = clock.now
-                if now >= nextClick {
-                    guard self?.click(at: target, source: source) == true else { return }
+                if self.phase == .waiting, target != initialPosition {
+                    initialPosition = nil
+                    self.beginClicking(at: target)
+                }
+                if self.phase == .clicking, now >= nextClick {
+                    guard self.click(at: target, source: source) else { return }
                     nextClick = now + interval
                 }
-                try? await clock.sleep(until: min(nextClick, now + .milliseconds(50)))
+                let nextCheck = now + .milliseconds(50)
+                try? await clock.sleep(until: self.phase == .clicking ? min(nextClick, nextCheck) : nextCheck)
             }
         }
     }
 
-    func stop(message: String? = nil) {
-        guard isActive else { return }
-        run?.cancel()
-        run = nil
-        phase = .idle
-        self.message = message
+    func stop(message: String? = nil, keepCapsule: Bool = false) {
+        guard showsCapsule else { return }
+        let showFinalCount = keepCapsule && phase == .clicking
+        activityTask?.cancel()
+        activityTask = nil
+        clickWindow?.onBongoPointerExit = nil
+        clickWindow = nil
+        if isActive { self.message = message }
+        phase = showFinalCount ? .finished : .idle
+        if showFinalCount {
+            activityTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled else { return }
+                self?.phase = .idle
+                self?.activityTask = nil
+            }
+        }
     }
 
-    private func canContinue(at target: CGPoint, game: NSRunningApplication) -> Bool {
+    private func pointerLocation(game: NSRunningApplication) -> CGPoint? {
         guard !game.isTerminated else {
             stop(message: "Bongo Cat 已退出。")
-            return false
+            return nil
         }
-        guard CGEvent(source: nil)?.location == target else {
-            stop(message: "鼠标已移动，连点已停止。")
-            return false
+        guard NotchIntegration.shared.canShowBongoClickRegion else {
+            stop(message: "灵动岛已隐藏。")
+            return nil
         }
-        return true
+        guard let pointer = CGEvent(source: nil)?.location else {
+            stop(message: "无法读取鼠标位置。")
+            return nil
+        }
+        if phase == .clicking, clickWindow?.containsBongoClickRegion(at: NSEvent.mouseLocation) != true {
+            stopAfterPointerExit()
+            return nil
+        }
+        return pointer
+    }
+
+    private func beginClicking(at target: CGPoint) {
+        guard let window = NotchIntegration.shared.bongoClickWindow(at: target) else { return }
+        clickWindow = window
+        window.onBongoPointerExit = { [weak self] in self?.stopAfterPointerExit() }
+        phase = .clicking
+    }
+
+    private func stopAfterPointerExit() {
+        stop(message: "鼠标已移出连点胶囊。", keepCapsule: true)
     }
 
     private func click(at target: CGPoint, source: CGEventSource) -> Bool {
+        guard let clickWindow, NotchIntegration.shared.bongoClickWindow(at: target) === clickWindow else {
+            stop(message: "鼠标已离开胶囊，或胶囊被遮挡。", keepCapsule: true)
+            return false
+        }
         guard CGPreflightPostEventAccess(),
             let down = CGEvent(
                 mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: target, mouseButton: .left),

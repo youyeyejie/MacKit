@@ -25,6 +25,8 @@ import SwiftUI
 
 class DynamicIslandWindow: NSPanel {
     private var interactionFrame: NSRect = .zero
+    private weak var bongoClickRegion: NSView?
+    var onBongoPointerExit: (() -> Void)?
     private var globalPointerMonitor: Any?
     private var localPointerMonitor: Any?
 
@@ -39,21 +41,71 @@ class DynamicIslandWindow: NSPanel {
             .contains(convertPoint(fromScreen: point))
     }
 
+    func updateBongoClickRegion(_ region: NSView) {
+        bongoClickRegion = region
+        updatePointerRouting()
+    }
+
+    func removeBongoClickRegion(_ region: NSView) {
+        guard bongoClickRegion === region else { return }
+        bongoClickRegion = nil
+        updatePointerRouting()
+    }
+
+    func canReceiveBongoClick(at point: NSPoint) -> Bool {
+        guard containsBongoClickRegion(at: point), containsBongoClickRegion(at: NSEvent.mouseLocation) else {
+            return false
+        }
+        updatePointerRouting()
+        return !ignoresMouseEvents && NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0) == windowNumber
+    }
+
+    func containsBongoClickRegion(at point: NSPoint) -> Bool {
+        isVisible && alphaValue >= 0.01 && containsBongoClickPoint(convertPoint(fromScreen: point))
+    }
+
+    private func containsBongoClickPoint(_ point: NSPoint) -> Bool {
+        guard let region = bongoClickRegion, region.window === self, !region.isHiddenOrHasHiddenAncestor else {
+            return false
+        }
+        return Capsule().path(in: region.bounds).contains(region.convert(point, from: nil))
+    }
+
     private func updatePointerRouting() {
         let local = convertPoint(fromScreen: NSEvent.mouseLocation)
-        ignoresMouseEvents = !isVisible || alphaValue < 0.01 || !interactionFrame.contains(local)
+        let shouldIgnore =
+            !isVisible || alphaValue < 0.01 || !(interactionFrame.contains(local) || containsBongoClickPoint(local))
+        if ignoresMouseEvents != shouldIgnore { ignoresMouseEvents = shouldIgnore }
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown, .leftMouseUp, .leftMouseDragged, .rightMouseDown, .rightMouseUp, .rightMouseDragged,
+            .otherMouseDown, .otherMouseUp, .otherMouseDragged, .scrollWheel:
+            // Consume clicks before they reach the island's SwiftUI controls.
+            if containsBongoClickPoint(event.locationInWindow) { return }
+        default:
+            break
+        }
+        super.sendEvent(event)
     }
 
     private func installPointerRouting() {
-        globalPointerMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) {
-            [weak self] _ in
-            self?.updatePointerRouting()
+        let motion: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        globalPointerMonitor = NSEvent.addGlobalMonitorForEvents(matching: motion) { [weak self] event in
+            self?.handlePointerMotion(event)
         }
-        localPointerMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) {
-            [weak self] event in
-            self?.updatePointerRouting()
+        localPointerMonitor = NSEvent.addLocalMonitorForEvents(matching: motion) { [weak self] event in
+            self?.handlePointerMotion(event)
             return event
         }
+    }
+
+    private func handlePointerMotion(_ event: NSEvent) {
+        updatePointerRouting()
+        guard let onBongoPointerExit else { return }
+        let point = event.window?.convertPoint(toScreen: event.locationInWindow) ?? event.locationInWindow
+        if !containsBongoClickRegion(at: point) { onBongoPointerExit() }
     }
 
     override func close() {
@@ -108,6 +160,28 @@ class DynamicIslandWindow: NSPanel {
 
     override var canBecomeMain: Bool { false }
 
+}
+
+/// Reports the capsule separately so it can catch clicks without expanding the island.
+struct BongoClickRegion: NSViewRepresentable {
+    func makeNSView(context: Context) -> RegionView { RegionView() }
+    func updateNSView(_ view: RegionView, context: Context) {}
+
+    static func dismantleNSView(_ view: RegionView, coordinator: ()) {
+        (view.window as? DynamicIslandWindow)?.removeBongoClickRegion(view)
+    }
+
+    final class RegionView: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            (window as? DynamicIslandWindow)?.updateBongoClickRegion(self)
+        }
+
+        override func layout() {
+            super.layout()
+            (window as? DynamicIslandWindow)?.updateBongoClickRegion(self)
+        }
+    }
 }
 
 /// Reports the visible notch, rather than the oversized transparent hosting area.

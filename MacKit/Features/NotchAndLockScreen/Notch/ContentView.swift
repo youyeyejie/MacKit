@@ -38,6 +38,8 @@ import SwiftUI
 
 @MainActor
 struct ContentView: View {
+    private let bongoClicker: BongoClickerService
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject var vm: DynamicIslandViewModel
 
     @ObservedObject var coordinator = DynamicIslandViewCoordinator.shared
@@ -406,9 +408,10 @@ struct ContentView: View {
     }
 
     /// Whether the notch/island should hide off-screen when closed on a non-notch display.
-    /// Temporarily reveals the notch when a sneakPeek HUD (volume, brightness, music, etc.) is active.
+    /// Temporarily reveals the notch for a sneak peek or the Bongo Cat activity.
     private var shouldHideUntilHover: Bool {
         hideNonNotchUntilHover && isNonNotchScreen && vm.notchState == .closed && !isSneakPeekVisibleOnCurrentScreen
+            && !bongoClicker.showsCapsule
     }
 
     /// Whether the fallback top-edge hover detector should run.
@@ -493,6 +496,10 @@ struct ContentView: View {
         return AnyShape(currentNotchShape)
     }
 
+    init(bongoClicker: BongoClickerService) {
+        self.bongoClicker = bongoClicker
+    }
+
     var body: some View {
         installRootLifecycleHandlers(on: rootBodyView)
     }
@@ -538,6 +545,10 @@ struct ContentView: View {
                     : .clear,
                 radius: NotchConfiguration.cornerRadiusScaling ? 10 : 5
             )
+            .overlay(alignment: .bottom) {
+                BongoClickerActivity(service: bongoClicker, showsActivity: !lockScreenManager.isLocked)
+                    .alignmentGuide(.bottom) { $0[.top] - BongoClickerActivity.spacing }
+            }
             // Extra horizontal inset for Dynamic Island mode so the shadow
             // is not clipped by the outer frame constraint
             .padding(.horizontal, isIslandMode ? dynamicIslandShadowInset : 0)
@@ -607,6 +618,7 @@ struct ContentView: View {
                     ? -(vm.closedNotchSize.height + pillTopOffset + currentShadowPadding + 10)
                     : 0
             )
+            .animation(reduceMotion ? nil : BongoClickerActivity.visibilityAnimation, value: bongoClicker.showsCapsule)
             .onAppear(perform: {
                 if coordinator.firstLaunch {
                     // Single open during first launch; closeHello() handles the timed close.
@@ -720,7 +732,7 @@ struct ContentView: View {
             await monitorFullscreenMedia(fullscreenCheckToMonitor)
         }
         .environmentObject(privacyManager)
-        .background(dragDetector)
+        .background(dragDetector.padding(.bottom, BongoClickerActivity.windowClearance))
         .environmentObject(vm)
     }
 

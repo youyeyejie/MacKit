@@ -40,6 +40,7 @@ extension AtollAppDelegate {
 }
 
 class AtollAppDelegate: NSObject, NSApplicationDelegate {
+    private let bongoClicker: BongoClickerService
     var statusItem: NSStatusItem?
     var windows: [NSScreen: NSWindow] = [:]
     var viewModels: [NSScreen: DynamicIslandViewModel] = [:]
@@ -70,6 +71,11 @@ class AtollAppDelegate: NSObject, NSApplicationDelegate {
     //
     //    // Debouncing mechanism for window size updates
     //    private var windowSizeUpdateWorkItem: DispatchWorkItem?
+
+    init(bongoClicker: BongoClickerService) {
+        self.bongoClicker = bongoClicker
+        super.init()
+    }
 
     private func debouncedUpdateWindowSize() {
         // Cancel any existing work item
@@ -312,7 +318,7 @@ class AtollAppDelegate: NSObject, NSApplicationDelegate {
         // collectionBehavior is configured in DynamicIslandWindow.init
 
         window.contentView = FirstMouseHostingView(
-            rootView: ContentView()
+            rootView: ContentView(bongoClicker: bongoClicker)
                 .environmentObject(viewModel)
             //.moveToSky()
         )
@@ -412,10 +418,13 @@ class AtollAppDelegate: NSObject, NSApplicationDelegate {
     /// shadow insets and top-offset only when the screen lacks a physical notch
     /// and the user has chosen the Dynamic Island style.
     private func adjustedSizeForScreen(_ baseSize: CGSize, screen: NSScreen) -> CGSize {
-        guard shouldUseDynamicIslandMode(for: screen.localizedName) else {
-            return baseSize
-        }
         var adjusted = baseSize
+        // Keep the detached capsule and its exit transition inside the hosting window.
+        adjusted.height += BongoClickerActivity.windowClearance
+
+        guard shouldUseDynamicIslandMode(for: screen.localizedName) else {
+            return adjusted
+        }
         // Match the content shell: one bottom shadow clearance (not two),
         // plus a compact four-point content inset. Base size already has shadow padding.
         adjusted.width += dynamicIslandShadowInset * 2 + 24

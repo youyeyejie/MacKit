@@ -389,6 +389,7 @@
 				<string>4EE92B186888A013BCAD8C99</string>
 				<string>1CCA6218B7FF9835EEA40F0B</string>
 				<string>7313A542A869471186144782</string>
+				<string>5F97FBE41AE23405B6FCD777</string>
 				<string>7F307B39B4D2A43824559469</string>
 				<string>286714D0B56581E92622BE60</string>
 				<string>9961D3340A00FAB5DB48A31D</string>
@@ -1423,14 +1424,14 @@
 			<key>fileRef</key>
 			<string>55822C1BEFB4D2467902121C</string>
 		</dict>
-		<key>1B423658DE4AC9F4370AA134</key>
+		<key>7BB8F2D01D3111B4D7088997</key>
 		<dict>
 			<key>isa</key>
 			<string>PBXFileReference</string>
 			<key>lastKnownFileType</key>
 			<string>sourcecode.swift</string>
 			<key>path</key>
-			<string>MacKit/Features/NotchAndLockScreen/Activities/FocusIndicator.swift</string>
+			<string>MacKit/Features/NotchAndLockScreen/Activities/BongoClickerActivity.swift</string>
 			<key>sourceTree</key>
 			<string>SOURCE_ROOT</string>
 		</dict>
@@ -1442,6 +1443,7 @@
 			<string>Activities</string>
 			<key>children</key>
 			<array>
+				<string>7BB8F2D01D3111B4D7088997</string>
 				<string>1B423658DE4AC9F4370AA134</string>
 				<string>5AFF081ABBFD0FD8D21BDFE6</string>
 				<string>B0BBA084B904C97E4CD690BF</string>
@@ -1477,6 +1479,24 @@
 			</array>
 			<key>sourceTree</key>
 			<string>&lt;group&gt;</string>
+		</dict>
+		<key>5F97FBE41AE23405B6FCD777</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXBuildFile</string>
+			<key>fileRef</key>
+			<string>7BB8F2D01D3111B4D7088997</string>
+		</dict>
+		<key>1B423658DE4AC9F4370AA134</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXFileReference</string>
+			<key>lastKnownFileType</key>
+			<string>sourcecode.swift</string>
+			<key>path</key>
+			<string>MacKit/Features/NotchAndLockScreen/Activities/FocusIndicator.swift</string>
+			<key>sourceTree</key>
+			<string>SOURCE_ROOT</string>
 		</dict>
 		<key>7F307B39B4D2A43824559469</key>
 		<dict>

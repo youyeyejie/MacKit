@@ -47,7 +47,7 @@ struct BongoClickerView: View {
                     .disabled(service.isActive)
                 }
                 Divider()
-                SettingsRow(title: "连点控制", subtitle: "三秒内把鼠标移到桌面空白处。开始连点后，移动鼠标即可停止。") {
+                SettingsRow(title: "连点控制", subtitle: "将鼠标移入灵动岛下方的胶囊开始连点，移出即停止。") {
                     if service.isActive {
                         Button("停止") { service.stop() }
                     } else if !model.permissions.accessibility {
@@ -63,8 +63,8 @@ struct BongoClickerView: View {
             SettingsRows(title: "运行状态") {
                 SettingsRow(title: "当前状态", subtitle: service.message) {
                     switch service.phase {
-                    case .idle: StatusPill(text: "已停止")
-                    case .countdown(let seconds): StatusPill(text: "\(seconds) 秒后开始", color: .orange)
+                    case .idle, .finished: StatusPill(text: "已停止")
+                    case .waiting: StatusPill(text: "等待鼠标移入", color: .orange)
                     case .clicking: StatusPill(text: "连点中", color: .green)
                     }
                 }

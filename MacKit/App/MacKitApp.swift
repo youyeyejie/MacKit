@@ -50,7 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.model.page = .atoll
             self?.showWindow()
         }
-        NotchIntegration.shared.start(notification)
+        NotchIntegration.shared.start(notification, bongoClicker: model.bongoClicker)
         NSApp.applicationIconImage = AppBrand.icon
         applyAppearance()
         hotkeys = GlobalHotKeys(
