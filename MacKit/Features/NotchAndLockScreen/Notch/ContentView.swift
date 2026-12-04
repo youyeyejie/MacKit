@@ -76,6 +76,7 @@ struct ContentView: View {
     @Default(.hideLyricsWhenPaused) private var hideLyricsPreference
     @Default(.showLyricsBelowBuiltinNotch) private var persistentIslandLyricsOnly
     @Default(.hideNonNotchUntilHover) private var hideExternalUntilHover
+    @State private var closedSurfaceHeight: CGFloat = 0
     @State private var onlyBuiltinDisplay = BuiltinLyricAvailability.hasOnlyBuiltinDisplay
     @State private var fullscreenMediaOnScreen: MediaWindowCheck?
     @Default(.showOnAllDisplays) var showOnAllDisplays
@@ -280,16 +281,9 @@ struct ContentView: View {
     }
 
     private var notchHorizontalPadding: CGFloat {
-        guard vm.notchState == .open else {
-            if !closedMediaVisible, mediaIndicatorItems.count == 1, mediaIndicatorItems.first?.id == "calendar" {
-                return 6
-            }
-            return activeCornerRadiusInsets.closed.bottom
-        }
-
-        return activeCornerRadiusInsets.opened.top - 5
-
-        return activeCornerRadiusInsets.opened.bottom - 5
+        vm.notchState == .open
+            ? activeCornerRadiusInsets.opened.top - 5
+            : activeCornerRadiusInsets.closed.bottom
     }
 
     private var notchBottomPadding: CGFloat {
@@ -536,6 +530,9 @@ struct ContentView: View {
             .padding(.horizontal, notchHorizontalPadding)
             .padding(.horizontal, vm.notchState == .open ? 12 : 0)
             .padding(.bottom, vm.notchState == .open ? (isIslandMode || coordinator.currentView == .terminal ? 4 : 12) : 0)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                if vm.notchState == .closed { closedSurfaceHeight = height }
+            }
             .background(.black)
             .clipShape(resolvedClipShape)
             .compositingGroup()
@@ -761,7 +758,7 @@ struct ContentView: View {
     func NotchLayout() -> some View {
         VStack(alignment: .center, spacing: 0) {
             if vm.notchState == .closed {
-                VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .center, spacing: 0) {
                     if let preview = coordinator.settingsPreview, preview.type == .battery {
                         BatteryTemporaryActivityView(
                             kind: preview.title.contains("不足")
@@ -854,7 +851,12 @@ struct ContentView: View {
                             && vm.notchState == .closed && reminderManager.isActive && enableReminderLiveActivity
                             && !vm.hideOnClosed
                         {
-                            ReminderLiveActivity(matchedWingWidth: reminderActivityWingWidth)
+                            let offsets = closedWingCenterOffsets(centerWidth: vm.closedNotchSize.width, rowHeight: vm.effectiveClosedNotchHeight)
+                            ReminderLiveActivity(
+                                matchedWingWidth: reminderActivityWingWidth,
+                                calendarCenterOffset: offsets.left,
+                                countdownCenterOffset: offsets.right
+                            )
                                 .transition(closedLiveActivitySwapTransition)
                         } else if !isCurrentScreenExpansionVisible && vm.notchState == .closed
                             && localSendLiveActivityActive && !vm.hideOnClosed
@@ -1059,6 +1061,8 @@ struct ContentView: View {
         let leftWingWidth = reminderActivityWingWidth
         let rightWingWidth = leftWingWidth
         let effectiveCenterWidth = inlineSneakPeekActive ? 380 : centerBaseWidth
+        let wingCenterOffsets = closedWingCenterOffsets(
+            centerWidth: effectiveCenterWidth, rowHeight: vm.effectiveClosedNotchHeight + (isHovering ? 8 : 0))
         let notchWidth = leftWingWidth + effectiveCenterWidth + rightWingWidth
         let badgeBaseSize = max(13, notchContentHeight * 0.36)
         let badgeDisplaySize =
@@ -1066,7 +1070,7 @@ struct ContentView: View {
         let badgeOffset = badgeOverlayOffset(for: secondary, badgeSize: badgeDisplaySize)
 
         HStack(spacing: 0) {
-            ClosedNotchWingLayout(cellSize: closedActivityCellSize) {
+            ClosedNotchWingLayout(cellSize: closedActivityCellSize, singleItemOffset: wingCenterOffsets.left) {
                 ForEach(mediaIndicatorItems) { item in
                     Image(systemName: item.symbol)
                         .renderingMode(.template)
@@ -1091,8 +1095,6 @@ struct ContentView: View {
                 }
             }
             .frame(width: leftWingWidth, height: notchContentHeight, alignment: .trailing)
-            .animation(.smooth(duration: 0.3), value: closedMediaVisible)
-            .animation(.smooth(duration: 0.3), value: mediaIndicatorItems.map(\.id))
 
             Rectangle()
                 .fill(.black)
@@ -1143,7 +1145,7 @@ struct ContentView: View {
                     .clipped()
                 )
 
-            ClosedNotchWingLayout(cellSize: closedActivityCellSize) {
+            ClosedNotchWingLayout(cellSize: closedActivityCellSize, singleItemOffset: wingCenterOffsets.right) {
                 if closedMediaVisible {
                     spectrumView(forceSpectrum: true)
                         .frame(width: 50, height: notchContentHeight)
@@ -1170,6 +1172,7 @@ struct ContentView: View {
                 }
                 if closedShelfCountVisible {
                     ShelfDocumentBadge(count: shelfState.items.count, height: closedActivityGlyphSize)
+                        .transition(.opacity)
                 }
                 if let secondary, case .reminder(let entry) = secondary {
                     MusicReminderSupplementView(
@@ -1179,17 +1182,17 @@ struct ContentView: View {
                         notchHeight: closedActivityCellSize
                     )
                     .frame(width: closedActivityCellSize, height: closedActivityCellSize)
+                    .transition(.opacity)
                 }
             }
             .frame(width: rightWingWidth, height: notchContentHeight, alignment: .leading)
             .contentShape(Rectangle())
-            .id(secondary?.id ?? "music-spectrum")
-            .contentTransition(.symbolEffect(.replace))
         }
         .frame(width: notchWidth, height: notchContentHeight)
         .frame(height: vm.effectiveClosedNotchHeight + (isHovering ? 8 : 0), alignment: .center)
         .animation(.smooth(duration: 0.25), value: secondary?.id)
         .animation(.smooth(duration: 0.25), value: shelfState.items.count)
+        .animation(.smooth(duration: 0.3), value: closedMediaVisible)
         .animation(.smooth(duration: 0.3), value: mediaIndicatorItems.map(\.id))
     }
 
@@ -1226,10 +1229,50 @@ struct ContentView: View {
     private var closedActivityCellSize: CGFloat { max(18, vm.effectiveClosedNotchHeight - 12) }
     private var closedActivityGlyphSize: CGFloat { closedActivityCellSize * 0.68 }
     private var closedActivitySlotGap: CGFloat { max(6, closedActivityCellSize * 0.22) }
+
+    private func closedWingCenterOffsets(centerWidth: CGFloat, rowHeight: CGFloat) -> (left: CGFloat, right: CGFloat) {
+        let rowWidth = centerWidth + 2 * reminderActivityWingWidth
+        let bannerWidth = builtinLyricShelfVisible ? max(180, vm.closedNotchSize.width + 2 * reminderActivityWingWidth) : 0
+        // Use the target row width. A measured width can still describe the
+        // previous frame while the notch is shrinking around its remaining slots.
+        let width = max(rowWidth, bannerWidth) + 2 * notchHorizontalPadding
+        let height = max(closedSurfaceHeight, rowHeight)
+        guard width > 0, height > 0 else { return (0, 0) }
+
+        let shape = resolvedClipShape.path(in: CGRect(x: 0, y: 0, width: width, height: height))
+        let y = rowHeight / 2
+        let midpoint = width / 2
+
+        // Find the sides of the clipped silhouette at the actual icon height.
+        func edge(from outerX: CGFloat) -> CGFloat {
+            var outside = outerX
+            var inside = midpoint
+            for _ in 0..<12 {
+                let x = (outside + inside) / 2
+                if shape.contains(CGPoint(x: x, y: y)) { inside = x } else { outside = x }
+            }
+            return inside
+        }
+
+        let rowLeft = midpoint - rowWidth / 2
+        let rowRight = midpoint + rowWidth / 2
+        let gapLeft = midpoint - centerWidth / 2
+        let gapRight = midpoint + centerWidth / 2
+        var physicalLeft = gapLeft
+        var physicalRight = gapRight
+        if let screen = NSScreen.screens.first(where: { $0.localizedName == currentScreenName }),
+            let leftArea = screen.auxiliaryTopLeftArea, let rightArea = screen.auxiliaryTopRightArea {
+            physicalLeft = midpoint - screen.frame.width / 2 + leftArea.width
+            physicalRight = midpoint + screen.frame.width / 2 - rightArea.width
+        }
+
+        return ((edge(from: 0) + physicalLeft - rowLeft - gapLeft) / 2,
+            (edge(from: width) + physicalRight - rowRight - gapRight) / 2)
+    }
+
     private func closedWingWidth(for count: Int) -> CGFloat {
-        let gap = closedActivityLeftCount <= 1 && closedActivityRightCount <= 1
-            ? closedActivitySlotGap * 0.65 : closedActivitySlotGap
-        return CGFloat(max(1, count)) * closedActivityCellSize + CGFloat(max(1, count) + 1) * gap
+        let slotCount = CGFloat(max(1, count))
+        return slotCount * closedActivityCellSize + (slotCount + 1) * closedActivitySlotGap
     }
     private var closedActivityLeftCount: Int { mediaIndicatorItems.count + (closedMediaVisible ? 1 : 0) }
     private var closedShelfCountVisible: Bool {
@@ -1964,7 +2007,8 @@ private struct MusicReminderSupplementView: View {
                 minutesCountdownView
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+        .frame(maxWidth: .infinity, maxHeight: .infinity,
+            alignment: style == .ringCountdown ? .center : .trailing)
     }
 
     private var ringCountdownView: some View {
@@ -2107,10 +2151,16 @@ struct FullScreenDropDelegate: DropDelegate {
 /// two outer gaps and all inner gaps, independently on each side of the notch.
 private struct ClosedNotchWingLayout: Layout {
     let cellSize: CGFloat
+    let singleItemOffset: CGFloat
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         CGSize(width: proposal.width ?? CGFloat(subviews.count) * cellSize, height: cellSize)
     }
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        if subviews.count == 1, let view = subviews.first {
+            view.place(at: CGPoint(x: bounds.midX + singleItemOffset, y: bounds.midY),
+                anchor: .center, proposal: ProposedViewSize(width: cellSize, height: cellSize))
+            return
+        }
         let gap = max(0, (bounds.width - CGFloat(subviews.count) * cellSize) / CGFloat(subviews.count + 1))
         for (index, view) in subviews.enumerated() {
             view.place(at: CGPoint(x: bounds.minX + gap + CGFloat(index) * (cellSize + gap) + cellSize / 2,
