@@ -22,6 +22,7 @@
 
 import AppKit
 import Combine
+import CoreAudio
 import Foundation
 
 final class NowPlayingController: ObservableObject, MediaControllerProtocol {
@@ -64,6 +65,9 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
     private var pauseConfirmationTask: Task<Void, Never>?
     private var pendingPausedState: PlaybackState?
     private var explicitPlaybackCommandUntil = Date.distantPast
+    private var systemPlaybackState = PlaybackState(bundleIdentifier: "", title: "", artist: "", album: "")
+    private var recentPlayingSources: [PlaybackState] = []
+    private var backgroundPlaybackTask: Task<Void, Never>?
 
     // MARK: - Initialization
     init?() {
@@ -101,6 +105,7 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
     }
 
     deinit {
+        backgroundPlaybackTask?.cancel()
         pauseConfirmationTask?.cancel()
         refreshTask?.cancel()
         restartTask?.cancel()
@@ -112,6 +117,8 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
     }
 
     func stopMonitoring() {
+        backgroundPlaybackTask?.cancel()
+        backgroundPlaybackTask = nil
         pauseConfirmationTask?.cancel()
         pauseConfirmationTask = nil
         pendingPausedState = nil
@@ -180,7 +187,7 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
     }
 
     @MainActor func toggleShuffle() async {
-        await refreshSnapshot()
+        guard await canControlCurrentSession() else { return }
         // MediaRemoteAdapter defines disabled=1, albums=2, tracks=3.
         // Send through the Apple-signed bridge rather than relying on host-private calls.
         let mode = playbackState.isShuffled ? 1 : 3
@@ -189,10 +196,11 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
         await refreshSnapshot()
     }
 
-    func toggleRepeat() async {
-        // MRMediaRemoteSendCommandFunction(7, nil)
+    @MainActor func toggleRepeat() async {
+        guard await canControlCurrentSession() else { return }
         let newRepeatMode = (playbackState.repeatMode == .off) ? 3 : (playbackState.repeatMode.rawValue - 1)
-        playbackState.repeatMode = RepeatMode(rawValue: newRepeatMode) ?? .off
+        systemPlaybackState.repeatMode = RepeatMode(rawValue: newRepeatMode) ?? .off
+        playbackState.repeatMode = systemPlaybackState.repeatMode
         MRMediaRemoteSetRepeatModeFunction(newRepeatMode)
     }
 
@@ -227,11 +235,15 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.terminatedSources.insert(id)
-                    guard self.playbackState.bundleIdentifier == id else { return }
+                    self.recentPlayingSources.removeAll { $0.bundleIdentifier == id }
+                    guard self.systemPlaybackState.bundleIdentifier == id else {
+                        self.publishPlayback()
+                        return
+                    }
                     self.pauseConfirmationTask?.cancel()
                     self.pauseConfirmationTask = nil
                     self.pendingPausedState = nil
-                    self.playbackState = PlaybackState(bundleIdentifier: "", title: "", artist: "", album: "")
+                    self.recordSystemPlayback(PlaybackState(bundleIdentifier: "", title: "", artist: "", album: ""))
                     self.lastReceivedAt = Date()
                 }
             })
@@ -313,15 +325,15 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
         let source = payload.parentApplicationBundleIdentifier ?? payload.bundleIdentifier
         if let source, terminatedSources.contains(source) { return }
         // Late diffs without an owner must not resurrect a terminated session.
-        if (source ?? "").isEmpty && playbackState.bundleIdentifier.isEmpty { return }
-        let changedSource = source != nil && source != playbackState.bundleIdentifier
+        if (source ?? "").isEmpty && systemPlaybackState.bundleIdentifier.isEmpty { return }
+        let changedSource = source != nil && source != systemPlaybackState.bundleIdentifier
         // Full snapshots can omit metadata during play/pause transitions too.
         // Preserve omitted fields for the same source instead of briefly publishing
         // an empty track (which refetches lyrics and flips the artwork twice).
         var value =
             changedSource
-            ? PlaybackState(bundleIdentifier: source ?? "", title: "", artist: "", album: "") : playbackState
-        if let title = payload.title, title != playbackState.title {
+            ? PlaybackState(bundleIdentifier: source ?? "", title: "", artist: "", album: "") : systemPlaybackState
+        if let title = payload.title, title != systemPlaybackState.title {
             // Metadata and the elapsed-time update can arrive separately.
             // Never use the preceding song's clock to select the new song's lyric.
             value.currentTime = 0
@@ -352,18 +364,18 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
             value.lastUpdated = Date()
         }
         if let playing = payload.playing {
-            if playing != playbackState.isPlaying && payload.elapsedTime == nil && !changedSource {
+            if playing != systemPlaybackState.isPlaying && payload.elapsedTime == nil && !changedSource {
                 let elapsed =
-                    playbackState.isPlaying
-                    ? max(0, Date().timeIntervalSince(playbackState.lastUpdated)) * playbackState.playbackRate : 0
-                value.currentTime = playbackState.currentTime + elapsed
+                    systemPlaybackState.isPlaying
+                    ? max(0, Date().timeIntervalSince(systemPlaybackState.lastUpdated)) * systemPlaybackState.playbackRate : 0
+                value.currentTime = systemPlaybackState.currentTime + elapsed
                 if value.duration > 0 { value.currentTime = min(value.currentTime, value.duration) }
                 value.lastUpdated = Date()
             }
             value.isPlaying = playing
         }
         if payload.playing == nil, let rate = payload.playbackRate { value.isPlaying = rate > 0 }
-        value.playbackRate = payload.playbackRate ?? (value.isPlaying ? (diff ? playbackState.playbackRate : 1) : 0)
+        value.playbackRate = payload.playbackRate ?? (value.isPlaying ? (diff ? systemPlaybackState.playbackRate : 1) : 0)
         if payload.playing == nil, payload.playbackRate == nil,
             pendingPausedState != nil, !changedSource {
             // Metadata-only diffs do not confirm that playback resumed.
@@ -371,7 +383,7 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
             value.playbackRate = 0
         }
         lastReceivedAt = Date()
-        if !value.isPlaying && playbackState.isPlaying && !changedSource
+        if !value.isPlaying && systemPlaybackState.isPlaying && !changedSource
             && Date() >= explicitPlaybackCommandUntil {
             pendingPausedState = value
             if pauseConfirmationTask == nil {
@@ -380,19 +392,92 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
                     guard let self, let paused = self.pendingPausedState else { return }
                     self.pendingPausedState = nil
                     self.pauseConfirmationTask = nil
-                    self.playbackState = paused
+                    self.recordSystemPlayback(paused)
                 }
             }
             // Preserve the transport state while publishing the new metadata.
             value.isPlaying = true
-            value.playbackRate = max(1, playbackState.playbackRate)
+            value.playbackRate = max(1, systemPlaybackState.playbackRate)
         } else {
             pauseConfirmationTask?.cancel()
             pauseConfirmationTask = nil
             pendingPausedState = nil
         }
-        playbackState = value
+        recordSystemPlayback(value)
     }
+
+    @MainActor private func recordSystemPlayback(_ state: PlaybackState) {
+        systemPlaybackState = state
+        if !state.bundleIdentifier.isEmpty {
+            recentPlayingSources.removeAll { $0.bundleIdentifier == state.bundleIdentifier }
+            if state.isPlaying, !state.title.isEmpty {
+                recentPlayingSources.insert(state, at: 0)
+                if recentPlayingSources.count > 8 { recentPlayingSources.removeLast() }
+            }
+        }
+        publishPlayback(force: true)
+    }
+
+    @MainActor private func publishPlayback(force: Bool = false) {
+        var displayState = systemPlaybackState
+        if !displayState.isPlaying, !recentPlayingSources.isEmpty {
+            if backgroundPlaybackTask == nil {
+                backgroundPlaybackTask = Task { @MainActor [weak self] in
+                    while !Task.isCancelled {
+                        do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                        guard let self else { return }
+                        self.publishPlayback()
+                    }
+                }
+            }
+            let outputs = activeAudioOutputBundleIDs()
+            if let playing = recentPlayingSources.first(where: { candidate in
+                outputs.contains { id in
+                    id == candidate.bundleIdentifier || id.hasPrefix(candidate.bundleIdentifier + ".")
+                }
+            }) {
+                displayState = playing
+            }
+        } else {
+            backgroundPlaybackTask?.cancel()
+            backgroundPlaybackTask = nil
+        }
+
+        if force || playbackState != displayState { playbackState = displayState }
+    }
+
+    private func activeAudioOutputBundleIDs() -> Set<String> {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var list = audioPropertyAddress(kAudioHardwarePropertyProcessObjectList)
+        var byteCount: UInt32 = 0
+        let stride = MemoryLayout<AudioObjectID>.stride
+        guard AudioObjectGetPropertyDataSize(system, &list, 0, nil, &byteCount) == noErr,
+            byteCount >= stride else { return [] }
+        var processes = [AudioObjectID](repeating: 0, count: Int(byteCount) / stride)
+        let status = processes.withUnsafeMutableBufferPointer { buffer -> OSStatus in
+            guard let address = buffer.baseAddress else { return kAudioHardwareUnspecifiedError }
+            return AudioObjectGetPropertyData(system, &list, 0, nil, &byteCount, address)
+        }
+        guard status == noErr else { return [] }
+        return Set(processes.prefix(Int(byteCount) / stride).compactMap { process in
+            var output = audioPropertyAddress(kAudioProcessPropertyIsRunningOutput)
+            var running: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            guard AudioObjectGetPropertyData(process, &output, 0, nil, &size, &running) == noErr, running != 0
+            else { return nil }
+            var bundle = audioPropertyAddress(kAudioProcessPropertyBundleID)
+            var value: Unmanaged<CFString>?
+            size = UInt32(MemoryLayout.size(ofValue: value))
+            guard AudioObjectGetPropertyData(process, &bundle, 0, nil, &size, &value) == noErr
+            else { return nil }
+            return value?.takeRetainedValue() as String?
+        })
+    }
+
+    private func audioPropertyAddress(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+        .init(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    }
+
 }
 
 struct NowPlayingUpdate: Codable {

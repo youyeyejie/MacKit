@@ -744,7 +744,7 @@ class MusicManager: ObservableObject {
         }
         sessionClearTask?.cancel()
         sessionClearTask = nil
-        if self.isPlaying && !state.isPlaying {
+        if self.isPlaying && !state.isPlaying && state.bundleIdentifier == bundleIdentifier {
             state.currentTime = max(state.currentTime, estimatedPlaybackPosition())
             state.lastUpdated = Date()
         }

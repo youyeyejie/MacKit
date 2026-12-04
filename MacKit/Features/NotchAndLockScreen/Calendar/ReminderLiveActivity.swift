@@ -29,6 +29,8 @@ import SwiftUI
 
 struct ReminderLiveActivity: View {
     var matchedWingWidth: CGFloat? = nil
+    var calendarCenterOffset: CGFloat = 0
+    var countdownCenterOffset: CGFloat = 0
     @EnvironmentObject var vm: DynamicIslandViewModel
     @ObservedObject var manager = ReminderLiveActivityManager.shared
 
@@ -53,10 +55,9 @@ struct ReminderLiveActivity: View {
         HStack(spacing: 0) {
             Color.clear
                 .frame(width: leftWingWidth, height: notchContentHeight)
-                .background(alignment: .leading) {
+                .overlay {
                     iconSection(for: reminder, now: now)
-                        .padding(.leading, wingPadding / 2)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                        .offset(x: calendarCenterOffset)
                 }
 
             Rectangle()
@@ -65,10 +66,9 @@ struct ReminderLiveActivity: View {
 
             Color.clear
                 .frame(width: rightWingWidth(for: reminder, now: now), height: notchContentHeight)
-                .background(alignment: .trailing) {
+                .overlay {
                     rightSection(for: reminder, now: now)
-                        .padding(.trailing, wingPadding / 2)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                        .offset(x: countdownCenterOffset)
                 }
         }
         .frame(height: notchContentHeight, alignment: .center)
