@@ -290,6 +290,11 @@ struct ContentView: View {
         currentShadowPadding
     }
 
+    private var openContentBottomPadding: CGFloat {
+        guard vm.notchState == .open else { return 0 }
+        return isIslandMode || coordinator.currentView != .shelf ? 4 : 12
+    }
+
     private var pillTopOffset: CGFloat {
         isIslandMode ? dynamicIslandTopOffset : 0
     }
@@ -529,7 +534,7 @@ struct ContentView: View {
             .frame(alignment: .top)
             .padding(.horizontal, notchHorizontalPadding)
             .padding(.horizontal, vm.notchState == .open ? 12 : 0)
-            .padding(.bottom, vm.notchState == .open ? (isIslandMode || coordinator.currentView == .terminal ? 4 : 12) : 0)
+            .padding(.bottom, openContentBottomPadding)
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                 if vm.notchState == .closed { closedSurfaceHeight = height }
             }
@@ -715,7 +720,7 @@ struct ContentView: View {
         .frame(
             maxWidth: (dynamicNotchSize.width + (vm.notchState == .open ? 24 : 0)
                 + (isDynamicIslandMode ? dynamicIslandShadowInset * 2 : 0)).rounded(),
-            maxHeight: (dynamicNotchSize.height + (vm.notchState == .open ? (isDynamicIslandMode ? 4 : 12) : 0)
+            maxHeight: (dynamicNotchSize.height + openContentBottomPadding
                 + (isDynamicIslandMode ? dynamicIslandTopOffset + dynamicIslandShadowInset : currentShadowPadding))
                 .rounded(),
             alignment: .top
