@@ -144,22 +144,7 @@ final class DockPreviewController {
             uniqueKeysWithValues: windows.compactMap { window in thumbnails.cached(window).map { (window.id, $0) } })
         showPanel(hit: hit)
         visible = true
-        refreshTask?.cancel()
-        refreshTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(900))
-                guard !Task.isCancelled, let self, self.sessionToken == token else { return }
-                let live = await DockWindowAccess.windows(pid: hit.app.processIdentifier)
-                guard !Task.isCancelled, self.sessionToken == token else { return }
-                let ids = Set(live.map(\.id))
-                self.windows = live
-                self.images = self.images.filter { ids.contains($0.key) }
-                if self.windows.isEmpty {
-                    self.close()
-                    return
-                }
-            }
-        }
+        startRefreshing(hit: hit, token: token)
         captureTask = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.thumbnails.refresh(windows) { [weak self] id, image in
@@ -170,7 +155,38 @@ final class DockPreviewController {
         }
     }
 
-    private func showPanel(hit: DockHit) {
+    private func startRefreshing(hit: DockHit, token: UUID, immediately: Bool = false) {
+        refreshTask?.cancel()
+        refreshTask = Task { @MainActor [weak self] in
+            var shouldWait = !immediately
+            while !Task.isCancelled {
+                if shouldWait {
+                    do { try await Task.sleep(for: .milliseconds(900)) } catch { return }
+                }
+                shouldWait = true
+                guard !Task.isCancelled, let self, self.sessionToken == token else { return }
+                let live = await DockWindowAccess.windows(pid: hit.app.processIdentifier)
+                guard !Task.isCancelled, self.sessionToken == token else { return }
+                self.applyLiveWindows(live, hit: hit)
+            }
+        }
+    }
+
+    private func applyLiveWindows(_ live: [DockWindow], hit: DockHit) {
+        guard !live.isEmpty else {
+            close()
+            return
+        }
+        let countChanged = windows.count != live.count
+        windows = live
+        let ids = Set(live.map(\.id))
+        images = images.filter { ids.contains($0.key) }
+        if countChanged, let panel {
+            panel.setFrame(panelFrame(for: hit), display: true)
+        }
+    }
+
+    private func panelFrame(for hit: DockHit) -> NSRect {
         let screen =
             NSScreen.screens.first { $0.frame.contains(CGPoint(x: hit.frame.midX, y: hit.frame.midY)) } ?? NSScreen.main
         let available = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1000, height: 700)
@@ -182,7 +198,11 @@ final class DockPreviewController {
             : CGSize(
                 width: min(CGFloat(min(windows.count, columns)) * 210 + 20, available.width - 16),
                 height: min(CGFloat((windows.count + columns - 1) / columns) * 172 + 12, available.height - 16))
-        let frame = DockGeometry.panel(anchor: hit.frame, size: size, screen: available, edge: hit.edge)
+        return DockGeometry.panel(anchor: hit.frame, size: size, screen: available, edge: hit.edge)
+    }
+
+    private func showPanel(hit: DockHit) {
+        let frame = panelFrame(for: hit)
         let panel =
             self.panel
             ?? NSPanel(
@@ -232,14 +252,23 @@ final class DockPreviewController {
         else { return }
         app.terminate()
     }
-    func closeWindow(_ window: DockWindow) { Task { await DockWindowAccess.close(window) } }
+    func closeWindow(_ window: DockWindow) {
+        let token = sessionToken
+        Task { @MainActor [weak self] in
+            await DockWindowAccess.close(window)
+            guard let self, self.visible, self.sessionToken == token,
+                let hit = self.session, hit.app.processIdentifier == window.pid else { return }
+            self.startRefreshing(hit: hit, token: token, immediately: true)
+        }
+    }
     func minimize(_ window: DockWindow) {
         guard !window.fullscreen else { return }
+        let token = sessionToken
         Task { @MainActor in
             await DockWindowAccess.setMinimized(true, windows: [window])
-            let current = await DockWindowAccess.windows(pid: window.pid)
-            guard self.visible, self.session?.app.processIdentifier == window.pid else { return }
-            self.windows = current
+            guard self.visible, self.sessionToken == token,
+                let hit = self.session, hit.app.processIdentifier == window.pid else { return }
+            self.startRefreshing(hit: hit, token: token, immediately: true)
         }
     }
 
