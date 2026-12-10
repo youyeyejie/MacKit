@@ -200,38 +200,6 @@ struct FileShareView: View {
                             }
                             .pickerStyle(.menu)
                             .frame(minWidth: 260)
-
-                            if let selected = quickShare.availableProviders.first(where: { $0.id == quickShareProvider }
-                            ) {
-                                HStack(alignment: .top, spacing: 8) {
-                                    Group {
-                                        if let imgData = selected.imageData, let nsImg = NSImage(data: imgData) {
-                                            Image(nsImage: compactMenuIcon(nsImg, size: 14))
-                                                .resizable()
-                                                .scaledToFit()
-                                                .frame(width: 14, height: 14)
-                                                .clipShape(RoundedRectangle(cornerRadius: 4))
-                                        } else {
-                                            Image(systemName: "square.and.arrow.up")
-                                                .frame(width: 14, height: 14)
-                                        }
-                                    }
-                                    .foregroundColor(.accentColor)
-
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("Currently: \(selected.id)")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                            .truncationMode(.tail)
-                                            .layoutPriority(1)
-                                            .fixedSize(horizontal: true, vertical: false)
-                                        Text("Files shared from the shelf will use this service")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
                         }
                         .padding()
                         .onAppear { vm.setAutoCloseSuppression(true, token: autoCloseToken) }
