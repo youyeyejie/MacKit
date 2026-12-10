@@ -72,7 +72,8 @@ final class SystemChangesObserver: MediaKeyInterceptorDelegate {
         volumeController.onVolumeChange = { [weak self] volume, muted, notifyAdjustment in
             Task { @MainActor in
                 guard let self else { return }
-                let changed = self.lastObservedMute != muted
+                let changed =
+                    self.lastObservedMute != muted
                     || abs((self.lastObservedVolume ?? volume) - volume) > 0.0001
                 self.lastObservedVolume = volume
                 self.lastObservedMute = muted
@@ -102,15 +103,14 @@ final class SystemChangesObserver: MediaKeyInterceptorDelegate {
         }
 
         mediaKeyInterceptor.delegate = self
-        let tapStarted = mediaKeyInterceptor.start()
-        if !tapStarted {
-            NSLog("⚠️ Media key interception unavailable; system HUD will remain visible")
-        }
         mediaKeyInterceptor.configuration = MediaKeyConfiguration(
             interceptVolume: volumeEnabled,
             interceptBrightness: brightnessEnabled,
             interceptCommandModifiedBrightness: keyboardBacklightEnabled
         )
+        if !mediaKeyInterceptor.start() {
+            NSLog("⚠️ Media key interception unavailable; system HUD will remain visible")
+        }
     }
 
     func update(volumeEnabled: Bool, brightnessEnabled: Bool, keyboardBacklightEnabled: Bool) {
@@ -141,7 +141,7 @@ final class SystemChangesObserver: MediaKeyInterceptorDelegate {
     }
 
     func stopObserving() {
-        mediaKeyInterceptor.stop()
+        mediaKeyInterceptor.configuration = .disabled
         mediaKeyInterceptor.delegate = nil
 
         volumeController.stop()

@@ -7,9 +7,32 @@ import ApplicationServices
 enum NetEaseMusicAccessibility {
     enum Control { case favorite }
 
+    static let bundleIdentifier = "com.netease.163music"
     static var isAvailable: Bool { AXIsProcessTrusted() && runningApp != nil }
     private static let queue = DispatchQueue(label: "com.atoll.netease.accessibility", qos: .userInitiated)
-    private static var runningApp: NSRunningApplication? { NSRunningApplication.runningApplications(withBundleIdentifier: "com.netease.163music").first }
+    private static var runningApp: NSRunningApplication? {
+        NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).first
+    }
+
+    static func play(_ app: NSRunningApplication, allowToggle: Bool) async -> Bool {
+        guard app.bundleIdentifier == bundleIdentifier else { return false }
+        return await perform {
+            for candidate in controlMenuItems(for: app) {
+                guard let label = title(candidate), attribute(candidate, kAXEnabledAttribute) as? Bool == true else {
+                    continue
+                }
+                switch label {
+                case "暂停", "Pause": return true
+                case "播放", "Play": break
+                case "播放/暂停", "Play/Pause":
+                    guard allowToggle else { continue }
+                default: continue
+                }
+                return AXUIElementPerformAction(candidate, kAXPressAction as CFString) == .success
+            }
+            return false
+        } ?? false
+    }
 
     static func read(_ control: Control) async -> Bool? {
         await perform { readState(control) }
@@ -46,22 +69,30 @@ enum NetEaseMusicAccessibility {
 
     private static func item(_ control: Control) -> AXUIElement? {
         guard isAvailable, let app = runningApp else { return nil }
-        let root = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(root, 0.3)
-        // CEF otherwise omits children for menus that have never been opened.
-        AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        AXUIElementSetAttributeValue(root, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
-        guard let value = attribute(root, kAXMenuBarAttribute), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-        let bar = value as! AXUIElement
-        guard let parent = children(bar).first(where: { ["控制", "Controls", "Control"].contains(title($0) ?? "") }), let menu = children(parent).first else { return nil }
-        let items = children(menu)
         if control == .favorite {
-            return items.first { candidate in
+            return controlMenuItems(for: app).first { candidate in
                 guard let label = title(candidate), favoriteState(forTitle: label) != nil else { return false }
                 return (attribute(candidate, kAXMenuItemCmdCharAttribute) as? String)?.uppercased() == "L"
             }
         }
         return nil
+    }
+
+    private static func controlMenuItems(for app: NSRunningApplication) -> [AXUIElement] {
+        guard !app.isTerminated else { return [] }
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(root, 0.3)
+        // CEF otherwise omits children for menus that have never been opened.
+        AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        AXUIElementSetAttributeValue(root, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        guard let value = attribute(root, kAXMenuBarAttribute), CFGetTypeID(value) == AXUIElementGetTypeID() else {
+            return []
+        }
+        let bar = value as! AXUIElement
+        guard let parent = children(bar).first(where: { ["控制", "Controls", "Control"].contains(title($0) ?? "") }),
+            let menu = children(parent).first
+        else { return [] }
+        return children(menu)
     }
 
     private static func title(_ element: AXUIElement) -> String? { attribute(element, kAXTitleAttribute) as? String }

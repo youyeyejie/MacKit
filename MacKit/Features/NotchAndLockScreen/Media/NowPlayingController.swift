@@ -23,15 +23,16 @@
 import AppKit
 import Combine
 import CoreAudio
+import Defaults
 import Foundation
 
 final class NowPlayingController: ObservableObject, MediaControllerProtocol {
+    private static let emptyPlaybackState = PlaybackState(bundleIdentifier: "", title: "", artist: "", album: "")
+
     func updatePlaybackInfo() async { await refreshSnapshot() }
 
     // MARK: - Properties
-    @Published private(set) var playbackState: PlaybackState = .init(
-        bundleIdentifier: "", title: "", artist: "", album: ""
-    )
+    @Published private(set) var playbackState = emptyPlaybackState
 
     var playbackStatePublisher: AnyPublisher<PlaybackState, Never> {
         $playbackState.eraseToAnyPublisher()
@@ -65,9 +66,14 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
     private var pauseConfirmationTask: Task<Void, Never>?
     private var pendingPausedState: PlaybackState?
     private var explicitPlaybackCommandUntil = Date.distantPast
-    private var systemPlaybackState = PlaybackState(bundleIdentifier: "", title: "", artist: "", album: "")
+    private var systemPlaybackState = emptyPlaybackState
     private var recentPlayingSources: [PlaybackState] = []
     private var backgroundPlaybackTask: Task<Void, Never>?
+
+    @MainActor var canLaunchIdleMediaApp: Bool {
+        isWorking && lastReceivedAt != .distantPast && !playbackState.isPlaying
+            && systemPlaybackState == Self.emptyPlaybackState
+    }
 
     // MARK: - Initialization
     init?() {
@@ -134,6 +140,42 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
     // MARK: - Protocol Implementation
     func play() async {
         guard await canControlCurrentSession() else { return }
+        sendPlayCommand()
+    }
+
+    @MainActor func playAfterOpening(_ app: NSRunningApplication) async {
+        guard let appID = app.bundleIdentifier else { return }
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(5)
+
+        repeat {
+            do { try await clock.sleep(for: .milliseconds(400)) } catch { return }
+            guard !app.isTerminated, Defaults[.idlePlayKeyApp] == appID else { return }
+            guard app.isFinishedLaunching, let snapshot = await snapshots.read() else { continue }
+            guard !Task.isCancelled, !app.isTerminated, Defaults[.idlePlayKeyApp] == appID,
+                !LockScreenManager.shared.isLocked, !DynamicIslandViewCoordinator.shared.cleaningActive
+            else { return }
+
+            let payload = snapshot.payload
+            let source = payload?.parentApplicationBundleIdentifier ?? payload?.bundleIdentifier
+            if let source, source != appID { return }
+            if playbackState.isPlaying || payload?.playing == true || (payload?.playbackRate ?? 0) > 0 { return }
+
+            if appID == NetEaseMusicAccessibility.bundleIdentifier {
+                // NetEase can expose its playback menu before registering a Now Playing session.
+                let canToggle = payload?.playing == false || payload?.playbackRate == 0
+                    || (payload?.hasSession != true && !activeAudioOutputBundleIDs().contains(appID))
+                if await NetEaseMusicAccessibility.play(app, allowToggle: canToggle) { return }
+            }
+            if source == appID {
+                guard !Task.isCancelled, Defaults[.idlePlayKeyApp] == appID else { return }
+                sendPlayCommand()
+                return
+            }
+        } while clock.now < deadline
+    }
+
+    private func sendPlayCommand() {
         explicitPlaybackCommandUntil = Date().addingTimeInterval(0.5)
         pauseConfirmationTask?.cancel()
         pauseConfirmationTask = nil
@@ -176,7 +218,7 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
 
     func canControlCurrentSession() async -> Bool {
         let expected = playbackState
-        guard !expected.bundleIdentifier.isEmpty, let payload = await snapshots.read() else { return false }
+        guard !expected.bundleIdentifier.isEmpty, let payload = await snapshots.read()?.payload else { return false }
         let source = payload.parentApplicationBundleIdentifier ?? payload.bundleIdentifier
         return source == expected.bundleIdentifier && payload.title == expected.title
             && playbackState.bundleIdentifier == expected.bundleIdentifier && playbackState.title == expected.title
@@ -209,8 +251,8 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
         refreshingSnapshot = true
         defer { refreshingSnapshot = false }
         let lastUpdate = lastReceivedAt
-        guard let payload = await snapshots.read(), lastReceivedAt == lastUpdate else { return }
-        await handleAdapterUpdate(NowPlayingUpdate(payload: payload, diff: false))
+        guard let update = await snapshots.read(), lastReceivedAt == lastUpdate else { return }
+        await handleAdapterUpdate(update)
     }
 
     @MainActor private func scheduleRestart() {
@@ -243,7 +285,7 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
                     self.pauseConfirmationTask?.cancel()
                     self.pauseConfirmationTask = nil
                     self.pendingPausedState = nil
-                    self.recordSystemPlayback(PlaybackState(bundleIdentifier: "", title: "", artist: "", album: ""))
+                    self.recordSystemPlayback(Self.emptyPlaybackState)
                     self.lastReceivedAt = Date()
                 }
             })
@@ -320,12 +362,22 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
 
     // MARK: - Update Methods
     @MainActor private func handleAdapterUpdate(_ update: NowPlayingUpdate) async {
-        let payload = update.payload
+        guard !stopped else { return }
         let diff = update.diff ?? false
+        // The stream sends an empty full payload when idle; a one-shot read returns JSON null.
+        if !diff && update.payload?.hasSession != true {
+            lastReceivedAt = Date()
+            pauseConfirmationTask?.cancel()
+            pauseConfirmationTask = nil
+            pendingPausedState = nil
+            if systemPlaybackState != Self.emptyPlaybackState { recordSystemPlayback(Self.emptyPlaybackState) }
+            return
+        }
+        guard let payload = update.payload else { return }
         let source = payload.parentApplicationBundleIdentifier ?? payload.bundleIdentifier
         if let source, terminatedSources.contains(source) { return }
         // Late diffs without an owner must not resurrect a terminated session.
-        if (source ?? "").isEmpty && systemPlaybackState.bundleIdentifier.isEmpty { return }
+        if diff && (source ?? "").isEmpty && systemPlaybackState.bundleIdentifier.isEmpty { return }
         let changedSource = source != nil && source != systemPlaybackState.bundleIdentifier
         // Full snapshots can omit metadata during play/pause transitions too.
         // Preserve omitted fields for the same source instead of briefly publishing
@@ -481,7 +533,7 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
 }
 
 struct NowPlayingUpdate: Codable {
-    let payload: NowPlayingPayload
+    let payload: NowPlayingPayload?
     let diff: Bool?
 }
 
@@ -501,6 +553,15 @@ struct NowPlayingPayload: Codable {
     let bundleIdentifier: String?
     let contentItemIdentifier: String?
     let contentURL: String?
+
+    var hasSession: Bool {
+        playing == true || (playbackRate ?? 0) > 0
+            || [
+                parentApplicationBundleIdentifier, bundleIdentifier, title, artist, album, contentItemIdentifier,
+                contentURL,
+            ]
+            .contains { $0?.isEmpty == false }
+    }
 }
 
 // Drain complete UTF-8 lines: partial multibyte characters must not discard a snapshot.
@@ -544,7 +605,7 @@ private actor SystemMediaSnapshotReader {
         timeout.cancel()
         return child.terminationStatus == 0
     }
-    func read() -> NowPlayingPayload? {
+    func read() -> NowPlayingUpdate? {
         guard let resources = Bundle.main.resourceURL else { return nil }
         let child = Process()
         child.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
@@ -563,6 +624,11 @@ private actor SystemMediaSnapshotReader {
         child.waitUntilExit()
         deadline.cancel()
         guard child.terminationStatus == 0 else { return nil }
-        return try? JSONDecoder().decode(NowPlayingPayload.self, from: data)
+        do {
+            let payload = try JSONDecoder().decode(NowPlayingPayload?.self, from: data)
+            return NowPlayingUpdate(payload: payload, diff: false)
+        } catch {
+            return nil
+        }
     }
 }

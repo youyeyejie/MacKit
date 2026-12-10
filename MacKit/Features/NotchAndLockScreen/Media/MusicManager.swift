@@ -463,6 +463,14 @@ class MusicManager: ObservableObject {
     // Active controller
     private var activeController: (any MediaControllerProtocol)?
 
+    @MainActor var canLaunchIdleMediaApp: Bool {
+        (activeController as? NowPlayingController)?.canLaunchIdleMediaApp == true
+    }
+
+    @MainActor func playAfterOpening(_ app: NSRunningApplication) async {
+        await (activeController as? NowPlayingController)?.playAfterOpening(app)
+    }
+
     // Pear Desktop auto-detection
 
     // Published properties for UI

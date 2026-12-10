@@ -21,7 +21,9 @@
  */
 
 import AppKit
+import Combine
 import CoreGraphics
+import Defaults
 import Foundation
 
 #if canImport(ApplicationServices)
@@ -34,6 +36,7 @@ private let NX_KEYTYPE_SOUND_DOWN: Int32 = 1
 private let NX_KEYTYPE_BRIGHTNESS_UP: Int32 = 2
 private let NX_KEYTYPE_BRIGHTNESS_DOWN: Int32 = 3
 private let NX_KEYTYPE_MUTE: Int32 = 7
+private let NX_KEYTYPE_PLAY: Int32 = 16
 
 enum MediaKeyDirection {
     case up
@@ -88,6 +91,9 @@ final class MediaKeyInterceptor {
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var isTapEnabled = false
+    private var idleAppPreference: AnyCancellable?
+    @MainActor private var idleAppLaunchTask: Task<Void, Never>?
+    private var swallowedPlayPress = false
     #if canImport(ApplicationServices)
         private var didRequestAccessibilityPrompt = false
     #endif
@@ -95,6 +101,22 @@ final class MediaKeyInterceptor {
     private let eventTapLocations: [CGEventTapLocation] = [.cghidEventTap, .cgSessionEventTap]
 
     private init() {}
+
+    func startIdleAppMonitoring() {
+        Defaults.Keys.migrateIdlePlayKeyApp()
+        idleAppPreference = Defaults.publisher(.idlePlayKeyApp, options: [])
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refreshIdleAppTap() }
+        refreshIdleAppTap()
+    }
+
+    func refreshIdleAppTap() {
+        if Defaults[.idlePlayKeyApp] != nil && AXIsProcessTrusted() {
+            start()
+        } else {
+            updateTapState()
+        }
+    }
 
     @discardableResult
     func start() -> Bool {
@@ -152,11 +174,16 @@ final class MediaKeyInterceptor {
         }
         CGEvent.tapEnable(tap: tap, enable: true)
         isTapEnabled = true
+        updateTapState()
         NSLog("✅ Media key event tap installed (HID)")
         return true
     }
 
-    func stop() {
+    @MainActor func stop() {
+        idleAppLaunchTask?.cancel()
+        idleAppLaunchTask = nil
+        idleAppPreference?.cancel()
+        idleAppPreference = nil
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
             CFMachPortInvalidate(tap)
@@ -167,6 +194,7 @@ final class MediaKeyInterceptor {
         eventTap = nil
         runLoopSource = nil
         isTapEnabled = false
+        swallowedPlayPress = false
     }
 
     private func updateTapState() {
@@ -174,6 +202,7 @@ final class MediaKeyInterceptor {
         let shouldEnable =
             configuration.interceptVolume || configuration.interceptBrightness
             || configuration.interceptCommandModifiedBrightness
+            || Defaults[.idlePlayKeyApp] != nil || swallowedPlayPress
         if shouldEnable != isTapEnabled {
             CGEvent.tapEnable(tap: tap, enable: shouldEnable)
             isTapEnabled = shouldEnable
@@ -181,6 +210,12 @@ final class MediaKeyInterceptor {
     }
 
     private func handleEvent(cgEvent: CGEvent, type: CGEventType) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            isTapEnabled = false
+            swallowedPlayPress = false
+            updateTapState()
+            return Unmanaged.passUnretained(cgEvent)
+        }
         guard let systemDefinedType = systemDefinedEventType,
             type == systemDefinedType,
             let nsEvent = NSEvent(cgEvent: cgEvent),
@@ -192,12 +227,19 @@ final class MediaKeyInterceptor {
         let data1 = nsEvent.data1
         let keyCode = (data1 & 0xFFFF_0000) >> 16
         let keyFlags = data1 & 0x0000_FFFF
-        let keyState = ((keyFlags & 0xFF00) >> 8) == 0xA  // 0xA = keyDown, 0xB = keyUp
+        let keyState = (keyFlags & 0xFF00) >> 8  // 0xA = keyDown, 0xB = keyUp
         let isRepeat = (keyFlags & 0x0001) == 1
+        if keyCode == NX_KEYTYPE_PLAY {
+            // The tap's source is installed on the main run loop.
+            let handled = MainActor.assumeIsolated {
+                handlePlayKey(state: keyState, isRepeat: isRepeat, modifiers: nsEvent.modifierFlags)
+            }
+            return handled ? nil : Unmanaged.passUnretained(cgEvent)
+        }
         let step = step(for: nsEvent)
         let modifiers = nsEvent.modifierFlags
 
-        guard keyState else {
+        guard keyState == 0xA else {
             // Swallow key-up events only when intercepting, otherwise let them pass through
             if shouldHandle(keyCode: Int32(keyCode), modifiers: modifiers) {
                 return nil
@@ -233,6 +275,39 @@ final class MediaKeyInterceptor {
         default:
             return Unmanaged.passUnretained(cgEvent)
         }
+    }
+
+    @MainActor
+    private func handlePlayKey(state: Int, isRepeat: Bool, modifiers: NSEvent.ModifierFlags) -> Bool {
+        if state == 0xB {
+            let handled = swallowedPlayPress
+            swallowedPlayPress = false
+            if handled { updateTapState() }
+            return handled
+        }
+        guard state == 0xA else { return false }
+        if isRepeat { return swallowedPlayPress }
+
+        swallowedPlayPress = false
+        guard modifiers.intersection([.command, .control, .option, .shift]).isEmpty,
+            let appID = Defaults[.idlePlayKeyApp],
+            !LockScreenManager.shared.isLocked, !DynamicIslandViewCoordinator.shared.cleaningActive,
+            MusicManager.shared.canLaunchIdleMediaApp,
+            let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: appID)
+        else { return false }
+
+        swallowedPlayPress = true
+        idleAppLaunchTask?.cancel()
+        idleAppLaunchTask = Task { @MainActor in
+            do {
+                let app = try await NSWorkspace.shared.openApplication(at: url, configuration: .init())
+                guard app.bundleIdentifier == appID, !Task.isCancelled else { return }
+                await MusicManager.shared.playAfterOpening(app)
+            } catch {
+                NSLog("Could not open idle media key application: %@", error.localizedDescription)
+            }
+        }
+        return true
     }
 
     private func shouldHandle(keyCode: Int32, modifiers: NSEvent.ModifierFlags) -> Bool {

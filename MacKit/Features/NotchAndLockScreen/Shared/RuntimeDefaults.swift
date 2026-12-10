@@ -248,6 +248,14 @@ extension Defaults.Keys {
 
     // MARK: Media playback
 
+    static let idlePlayKeyApp = Key<String?>("idlePlayKeyApp", default: nil)
+
+    static func migrateIdlePlayKeyApp() {
+        let legacyKey = "mackit.idlePlayKeyApp"
+        guard let app = UserDefaults.standard.string(forKey: legacyKey) else { return }
+        if Defaults[.idlePlayKeyApp] == nil { Defaults[.idlePlayKeyApp] = app }
+        UserDefaults.standard.removeObject(forKey: legacyKey)
+    }
     static let sneakPeekStyles = Key<SneakPeekStyle>("sneakPeekStyles", default: .standard)
 
     static let waitInterval = Key<Double>("waitInterval", default: 3)

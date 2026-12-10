@@ -4,12 +4,34 @@
 import AppKit
 import Defaults
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct NotchMediaSettingsView: View {
     private static let hideDelays: [Double] = [0, 1, 3, 5, 10, 15, 30, 60, -1]
     @Default(.pausedMediaHideDelay) private var pausedMediaHideDelay
+    @Default(.idlePlayKeyApp) private var idlePlayKeyApp
+    @ObservedObject private var accessibility = AccessibilityPermissionStore.shared
+
     var body: some View {
         Group {
+            UnifiedSettingsSection("播放键") {
+                SettingsRow(title: "媒体控制", subtitle: "选择无媒体活动时 F8 打开的应用") {
+                    Menu {
+                        Button("选择应用…", action: chooseIdlePlayKeyApp)
+                        if idlePlayKeyApp != nil {
+                            Button("恢复默认") { idlePlayKeyApp = nil }
+                        }
+                    } label: {
+                        Text(idlePlayKeyAppName).lineLimit(1)
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+                if idlePlayKeyApp != nil && !accessibility.isAuthorized {
+                    SettingsRow(title: "播放键需要辅助功能权限") {
+                        Button("前往系统设置") { accessibility.openSystemSettings() }
+                    }
+                }
+            }
             UnifiedSettingsSection("媒体控制") {
                 Defaults.Toggle(key: .showStandardMediaControls) { Text("启用媒体控制") }
                 Defaults.Toggle(key: .autoHideInactiveNotchMediaPlayer) { Text("自动隐藏未播放媒体的面板") }
@@ -36,5 +58,29 @@ struct NotchMediaSettingsView: View {
                 }
             }
         }
+        .onAppear { accessibility.refreshStatus() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            accessibility.refreshStatus()
+        }
+    }
+
+    private var idlePlayKeyAppName: String {
+        guard let idlePlayKeyApp else { return "系统默认" }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: idlePlayKeyApp) else {
+            return idlePlayKeyApp
+        }
+        return FileManager.default.displayName(atPath: url.path)
+    }
+
+    private func chooseIdlePlayKeyApp() {
+        let panel = NSOpenPanel()
+        panel.title = "选择播放键要打开的应用"
+        panel.prompt = "选择"
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.directoryURL = FileManager.default.urls(for: .applicationDirectory, in: .localDomainMask).first
+        guard panel.runModal() == .OK, let url = panel.url, let appID = Bundle(url: url)?.bundleIdentifier else {
+            return
+        }
+        idlePlayKeyApp = appID
     }
 }

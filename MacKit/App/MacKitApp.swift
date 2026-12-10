@@ -51,6 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.showWindow()
         }
         NotchIntegration.shared.start(notification, bongoClicker: model.bongoClicker)
+        MediaKeyInterceptor.shared.startIdleAppMonitoring()
         NSApp.applicationIconImage = AppBrand.icon
         applyAppearance()
         hotkeys = GlobalHotKeys(
@@ -190,6 +191,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidBecomeActive(_ notification: Notification) {
         model.permissions.refresh()
+        MediaKeyInterceptor.shared.refreshIdleAppTap()
         model.refreshLogin()
         model.finderCut.sync()
         model.missionControl.sync()
@@ -245,6 +247,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationWillTerminate(_ notification: Notification) {
+        MediaKeyInterceptor.shared.stop()
         NotchIntegration.shared.stop(notification)
         model.wallpaper.stop()
         model.bongoClicker.stop()
