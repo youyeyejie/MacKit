@@ -12,14 +12,20 @@ struct WindowSwitcherView: View {
     var body: some View {
         PageLayout {
             SettingsRows(title: "窗口切换") {
-                SettingsRow(title: "启用预览", subtitle: "⌘ Tab 切换窗口，⌘ ` 切换应用内窗口，方向键移动选择。") {
-                    Toggle("启用预览", isOn: Binding(get: { service.enabled }, set: service.setEnabled)).labelsHidden()
+                SettingsRow(title: "启用跨应用窗口预览", subtitle: "⌘ Tab 切换窗口，方向键移动选择。") {
+                    Toggle("启用跨应用窗口预览", isOn: Binding(get: { service.enabled }, set: service.setEnabled)).labelsHidden()
                         .toggleStyle(.switch).controlSize(.small)
+                }
+                Divider()
+                SettingsRow(title: "启用同应用窗口预览", subtitle: "⌘` 切换窗口，方向键移动选择。") {
+                    Toggle("启用同应用窗口预览", isOn: Binding(
+                        get: { service.applicationWindowsEnabled }, set: service.setApplicationWindowsEnabled))
+                        .labelsHidden().toggleStyle(.switch).controlSize(.small)
                 }
                 Divider()
                 SettingsRow(title: "启用按钮", subtitle: "⌘ Q 退出应用，⌘ W 关闭窗口，⌘ M 最小化窗口，⌘ ⇧ Q 退出所有应用。") {
                     Toggle("启用按钮", isOn: Binding(get: { service.buttonsEnabled }, set: service.setButtonsEnabled))
-                        .labelsHidden().toggleStyle(.switch).controlSize(.small).disabled(!service.enabled)
+                        .labelsHidden().toggleStyle(.switch).controlSize(.small).disabled(!service.hasEnabledShortcut)
                 }
             }
             SettingsRows(title: "调度中心增强") {

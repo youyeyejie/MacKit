@@ -14,6 +14,10 @@ final class WindowSwitcherService: FeatureModule {
 
     let id = FeatureID.windowSwitcher
     private(set) var enabled = UserDefaults.standard.bool(forKey: "windowSwitcher.enabled")
+    private(set) var applicationWindowsEnabled =
+        (UserDefaults.standard.object(forKey: "windowSwitcher.applicationWindowsEnabled") as? Bool)
+        ?? UserDefaults.standard.bool(forKey: "windowSwitcher.enabled")
+    var hasEnabledShortcut: Bool { enabled || applicationWindowsEnabled }
     private(set) var buttonsEnabled =
         (UserDefaults.standard.object(forKey: "windowSwitcher.buttonsEnabled") as? Bool) ?? true
     private var quitConfirmation: NSAlert?
@@ -43,13 +47,23 @@ final class WindowSwitcherService: FeatureModule {
     var isAvailable: Bool { AXIsProcessTrusted() }
 
     init() {
-        if enabled { start() }
+        sync()
     }
 
     func setEnabled(_ value: Bool) {
+        // Preserve the inherited setting before changing the old shared preference.
+        UserDefaults.standard.set(applicationWindowsEnabled, forKey: "windowSwitcher.applicationWindowsEnabled")
         enabled = value
         UserDefaults.standard.set(value, forKey: "windowSwitcher.enabled")
-        if value { start() } else { stop() }
+        if !value, running, mode == .applications { closeSession() }
+        sync()
+    }
+
+    func setApplicationWindowsEnabled(_ value: Bool) {
+        applicationWindowsEnabled = value
+        UserDefaults.standard.set(value, forKey: "windowSwitcher.applicationWindowsEnabled")
+        if !value, running, mode == .applicationWindows { closeSession() }
+        sync()
     }
 
     func setButtonsEnabled(_ value: Bool) {
@@ -86,9 +100,9 @@ final class WindowSwitcherService: FeatureModule {
     }
 
     func start() {
-        guard enabled, !suspended, tap == nil else { return }
+        guard hasEnabledShortcut, !suspended, tap == nil else { return }
         guard AXIsProcessTrusted() else {
-            message = "需要辅助功能权限才能监听 ⌘Tab。"
+            message = "需要辅助功能权限才能监听窗口切换快捷键。"
             return
         }
         let mask =
@@ -120,7 +134,7 @@ final class WindowSwitcherService: FeatureModule {
     }
 
     func sync() {
-        if enabled, !suspended { start() } else if !enabled { stop() }
+        if hasEnabledShortcut, !suspended { start() } else { stop() }
     }
 
     func stop() {
@@ -143,7 +157,7 @@ final class WindowSwitcherService: FeatureModule {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return Unmanaged.passUnretained(event)
         }
-        guard enabled, !suspended else { return Unmanaged.passUnretained(event) }
+        guard hasEnabledShortcut, !suspended else { return Unmanaged.passUnretained(event) }
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         let command = event.flags.contains(.maskCommand)
 
@@ -199,7 +213,7 @@ final class WindowSwitcherService: FeatureModule {
             guard command, !event.flags.contains(.maskControl), !event.flags.contains(.maskAlternate) else {
                 return Unmanaged.passUnretained(event)
             }
-            if keyCode == 48 {
+            if keyCode == 48, enabled {
                 if running {
                     advance(by: event.flags.contains(.maskShift) ? -1 : 1)
                 } else {
@@ -207,7 +221,7 @@ final class WindowSwitcherService: FeatureModule {
                 }
                 return nil
             }
-            if keyCode == 50 {
+            if keyCode == 50, applicationWindowsEnabled {
                 if running {
                     restrictToSelectedApplication(backwards: event.flags.contains(.maskShift))
                 } else {
@@ -216,7 +230,7 @@ final class WindowSwitcherService: FeatureModule {
                 return nil
             }
         } else if type == .keyUp {
-            if keyCode == 48 || keyCode == 50, running { return nil }
+            if running, (keyCode == 48 && enabled) || (keyCode == 50 && applicationWindowsEnabled) { return nil }
             if keyCode == 55, running {
                 commitSelection()
                 return nil
