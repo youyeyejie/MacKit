@@ -47,7 +47,10 @@ struct BongoClickerView: View {
                     .disabled(service.isActive)
                 }
                 Divider()
-                SettingsRow(title: "连点控制", subtitle: "将鼠标移入灵动岛下方的胶囊开始连点，移出即停止。") {
+                SettingsRow(
+                    title: "连点控制",
+                    subtitle: "鼠标移出连点胶囊即可停止。也可在终端运行：open mackit://bongo"
+                ) {
                     if service.isActive {
                         Button("停止") { service.stop() }
                     } else if !model.permissions.accessibility {

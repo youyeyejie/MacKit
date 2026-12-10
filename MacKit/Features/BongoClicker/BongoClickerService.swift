@@ -152,12 +152,16 @@ final class BongoClickerService {
     }
 
     private func stopAfterPointerExit() {
-        stop(message: "鼠标已移出连点胶囊。", keepCapsule: true)
+        stop(keepCapsule: true)
     }
 
     private func click(at target: CGPoint, source: CGEventSource) -> Bool {
         guard let clickWindow, NotchIntegration.shared.bongoClickWindow(at: target) === clickWindow else {
-            stop(message: "鼠标已离开胶囊，或胶囊被遮挡。", keepCapsule: true)
+            if self.clickWindow?.containsBongoClickRegion(at: NSEvent.mouseLocation) == true {
+                stop(message: "无法将点击发送到连点胶囊。", keepCapsule: true)
+            } else {
+                stopAfterPointerExit()
+            }
             return false
         }
         guard CGPreflightPostEventAccess(),
