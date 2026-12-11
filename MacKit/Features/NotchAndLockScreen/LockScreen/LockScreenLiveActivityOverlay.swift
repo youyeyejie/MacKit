@@ -33,12 +33,12 @@ struct LockScreenLiveActivityOverlay: View {
         max(0, notchSize.height - 12)
     }
 
-    private var horizontalPadding: CGFloat {
-        isDynamicIslandMode ? 8 : cornerRadiusInsets.closed.bottom
+    private var wingWidth: CGFloat {
+        ClosedNotchActivityLayout(notchHeight: notchSize.height).wingWidth()
     }
 
     private var totalWidth: CGFloat {
-        notchSize.width + (indicatorSize * 2) + (horizontalPadding * 2)
+        ClosedNotchActivityLayout.singleIndicatorWidth(for: notchSize)
     }
 
     private var collapsedScale: CGFloat {
@@ -54,21 +54,20 @@ struct LockScreenLiveActivityOverlay: View {
     var body: some View {
         HStack(spacing: 0) {
             Color.clear
-                .overlay(alignment: .leading) {
+                .overlay {
                     LockIconProgressView(progress: animator.progress)
                         .frame(width: indicatorSize, height: indicatorSize)
                 }
-                .frame(width: indicatorSize, height: notchSize.height)
+                .frame(width: wingWidth, height: notchSize.height)
 
             Rectangle()
                 .fill(.black)
-                .frame(width: notchSize.width, height: notchSize.height)
+                .frame(width: max(notchSize.width, ClosedNotchActivityLayout.minimumCenterWidth), height: notchSize.height)
 
             Color.clear
-                .frame(width: indicatorSize, height: notchSize.height)
+                .frame(width: wingWidth, height: notchSize.height)
         }
-        .frame(width: notchSize.width + (indicatorSize * 2), height: notchSize.height)
-        .padding(.horizontal, horizontalPadding)
+        .padding(.horizontal, ClosedNotchActivityLayout.horizontalPadding)
         .background(Color.black)
         .clipShape(
             isDynamicIslandMode
@@ -102,11 +101,7 @@ struct LockScreenLiveActivityOverlay: View {
 }
 
 extension LockScreenLiveActivityOverlay {
-    static func collapsedScale(for notchSize: CGSize, isDynamicIslandMode: Bool = false) -> CGFloat {
-        let indicatorSize = max(0, notchSize.height - 12)
-        let horizontalPadding = isDynamicIslandMode ? 8.0 : cornerRadiusInsets.closed.bottom
-        let totalWidth = notchSize.width + (indicatorSize * 2) + (horizontalPadding * 2)
-        guard totalWidth > 0 else { return 1 }
-        return notchSize.width / totalWidth
+    static func collapsedScale(for notchSize: CGSize) -> CGFloat {
+        notchSize.width / ClosedNotchActivityLayout.singleIndicatorWidth(for: notchSize)
     }
 }

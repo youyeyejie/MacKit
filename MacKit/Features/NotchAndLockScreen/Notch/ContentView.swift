@@ -268,12 +268,15 @@ struct ContentView: View {
         enableMinimalisticUI || showStandardMediaControls
     }
 
-    private var isMusicHUDDeferredAfterUnlock: Bool {
-        lockScreenManager.shouldDelayPostUnlockMusicHUD
+    private var unlockHandoff: UnlockNotchHandoff? {
+        guard let handoff = lockScreenManager.unlockHandoff, handoff.screenName == currentScreenName else { return nil }
+        return handoff
     }
 
+    private var isShowingUnlockHandoff: Bool { unlockHandoff != nil }
+
     private var interactionsEnabled: Bool {
-        !lockScreenManager.isLocked
+        !lockScreenManager.isLocked && !isShowingUnlockHandoff
     }
 
     private var isIslandMode: Bool {
@@ -283,7 +286,7 @@ struct ContentView: View {
     private var notchHorizontalPadding: CGFloat {
         vm.notchState == .open
             ? activeCornerRadiusInsets.opened.top - 5
-            : activeCornerRadiusInsets.closed.bottom
+            : ClosedNotchActivityLayout.horizontalPadding
     }
 
     private var notchBottomPadding: CGFloat {
@@ -306,7 +309,7 @@ struct ContentView: View {
             && closedMusicContentEnabled
             && !vm.hideOnClosed
             && !lockScreenManager.isLocked
-            && !isMusicHUDDeferredAfterUnlock
+
     }
 
     private var closedLiveActivitySwapTransition: AnyTransition {
@@ -373,9 +376,31 @@ struct ContentView: View {
             && !musicManager.isPlayerIdle && !lockScreenManager.isLocked
     }
 
+    @State private var reminderHoldingLyricSlot: String?
+
+    private var routesLyricsToThisScreen: Bool {
+        isBuiltinScreen ? routeLyricsToBuiltin : (!persistentIslandLyricsOnly || hasPersistentExternalIsland)
+    }
+
+    private var reminderDuringPlayback: String? {
+        guard vm.notchState == .closed, enableReminderLiveActivity, routesLyricsToThisScreen,
+            !lockScreenManager.isLocked, !musicManager.isPlayerIdle else { return nil }
+        return reminderManager.activeReminder?.id
+    }
+
+    private var visibleReminderBanner: ReminderLiveActivityManager.ReminderEntry? {
+        guard vm.notchState == .closed, !vm.hideOnClosed, !lockScreenManager.isLocked,
+            enableReminderLiveActivity, let reminder = reminderManager.activeReminder
+        else { return nil }
+        let timedBanner = reminderManager.showsReminderBanner && Defaults[.sneakPeekStyles] == .standard
+        let holdsLyricSlot = routesLyricsToThisScreen
+            && (reminderDuringPlayback == reminder.id || reminderHoldingLyricSlot == reminder.id)
+        return timedBanner || holdsLyricSlot ? reminder : nil
+    }
+
     private var externalLyricsVisible: Bool {
         (!persistentIslandLyricsOnly || hasPersistentExternalIsland) && lyricsPlaybackVisible && !isBuiltinScreen
-            && !hideFullscreenMedia
+            && !hideFullscreenMedia && visibleReminderBanner == nil
     }
 
     private var routeLyricsToBuiltin: Bool {
@@ -384,6 +409,7 @@ struct ContentView: View {
 
     private var builtinLyricShelfVisible: Bool {
         guard lyricsPlaybackVisible, routeLyricsToBuiltin, vm.notchState == .closed, !hideFullscreenMedia,
+            visibleReminderBanner == nil,
             let screen = NSScreen.screens.first(where: { $0.localizedName == currentScreenName }),
             let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
         else { return false }
@@ -410,14 +436,15 @@ struct ContentView: View {
     /// Temporarily reveals the notch for a sneak peek or the Bongo Cat activity.
     private var shouldHideUntilHover: Bool {
         hideNonNotchUntilHover && isNonNotchScreen && vm.notchState == .closed && !isSneakPeekVisibleOnCurrentScreen
-            && !bongoClicker.showsCapsule
+            && !bongoClicker.showsCapsule && !isShowingUnlockHandoff
+            && !(reminderManager.showsReminderBanner && visibleReminderBanner != nil)
     }
 
     /// Whether the fallback top-edge hover detector should run.
     /// This is only needed when the notch is fully hidden off-screen and
     /// regular `.onHover` hit-testing may not trigger reliably.
     private var shouldUseHiddenEdgeHoverPolling: Bool {
-        hideNonNotchUntilHover && isNonNotchScreen && !lockScreenManager.isLocked
+        hideNonNotchUntilHover && isNonNotchScreen && interactionsEnabled
     }
 
     /// Whether the LocalSend live activity should be shown
@@ -517,7 +544,7 @@ struct ContentView: View {
                     closedMediaDragOffset = offset
                 }
             }) { direction in
-                guard vm.notchState == .closed, !lockScreenManager.isLocked else { return false }
+                guard vm.notchState == .closed, interactionsEnabled else { return false }
                 switch direction {
                 case .down:
                     guard Defaults[.swipeDownToExpandNotch], !coordinator.isHoverOpenSuppressed else { return false }
@@ -538,8 +565,18 @@ struct ContentView: View {
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                 if vm.notchState == .closed { closedSurfaceHeight = height }
             }
+            .modifier(UnlockSurfaceSizing(handoff: unlockHandoff))
             .background(.black)
             .clipShape(resolvedClipShape)
+            .onGeometryChange(for: UUID?.self) { geometry in
+                guard let handoff = unlockHandoff, !handoff.isAnimating,
+                    abs(geometry.size.width - handoff.surfaceSize.width) < 1,
+                    abs(geometry.size.height - handoff.surfaceSize.height) < 1 else { return nil }
+                return handoff.id
+            } action: { id in
+                if let id { lockScreenManager.beginUnlockTransition(id: id) }
+            }
+            .offset(y: unlockHandoff.map { $0.isAnimating ? 0 : $0.verticalOffset } ?? 0)
             .compositingGroup()
             .shadow(
                 color: ((vm.notchState == .open || isHovering) && NotchConfiguration.enableShadow)
@@ -754,9 +791,17 @@ struct ContentView: View {
     }
 
     private func installSecondaryRootLifecycleHandlers<Content: View>(on view: Content) -> some View {
-        view.onDisappear {
-            performViewTeardown()
-        }
+        view
+            .onChange(of: reminderManager.activeReminder?.id) { _, id in
+                if reminderHoldingLyricSlot != id { reminderHoldingLyricSlot = nil }
+            }
+            .onChange(of: reminderDuringPlayback, initial: true) { _, id in
+                // Reserve the banner even when the first track has no lyrics.
+                if let id { reminderHoldingLyricSlot = id }
+            }
+            .onDisappear {
+                performViewTeardown()
+            }
     }
 
     @ViewBuilder
@@ -804,6 +849,7 @@ struct ContentView: View {
                         }()
                         let canShowMusicDuringExpansion =
                             !isCurrentScreenExpansionVisible
+                            || (currentScreenExpansionType == .lockScreen && !lockScreenManager.isLocked)
                             || currentScreenExpansionType == .music
                             || expansionMatchesSecondary
                         let isAirPodsListeningModeSneak =
@@ -869,7 +915,7 @@ struct ContentView: View {
                             LocalSendLiveActivity()
                                 .transition(.blurReplace.animation(.interactiveSpring(dampingFraction: 1.2)))
                         } else if (!isCurrentScreenExpansionVisible || currentScreenExpansionType == .lockScreen)
-                            && vm.notchState == .closed && (lockScreenManager.isLocked || !lockScreenManager.isLockIdle)
+                            && vm.notchState == .closed && lockScreenManager.isLocked
                             && Defaults[.enableLockScreenLiveActivity] && !vm.hideOnClosed
                         {
                             LockScreenLiveActivity()
@@ -927,36 +973,31 @@ struct ContentView: View {
                                     .foregroundStyle(.gray)
                                     .padding(.bottom, 10)
                                 }
-                            } else if coordinator.sneakPeek.type == .reminder {
-                                if !vm.hideOnClosed && activeSneakPeekStyle == .standard,
-                                    let reminder = reminderManager.activeReminder
-                                {
-                                    GeometryReader { geo in
-                                        let chipColor = Color(nsColor: reminder.event.calendar.color)
-                                            .ensureMinimumBrightness(factor: 0.7)
-                                        let title = reminder.event.title.isEmpty ? "Upcoming Reminder" : reminder.event.title
-                                        HStack(spacing: 6) {
-                                            RoundedRectangle(cornerRadius: 2)
-                                                .fill(chipColor)
-                                                .frame(width: 8, height: 12)
-                                            Text(title)
-                                                .lineLimit(1)
-                                                .truncationMode(.tail)
-                                                .layoutPriority(0)
-                                            Text("• " + reminderSneakPeekTiming(for: reminder, now: reminderManager.currentDate))
-                                                .lineLimit(1)
-                                                .fixedSize(horizontal: true, vertical: false)
-                                                .layoutPriority(1)
-                                        }
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(reminderColor(for: reminder, now: reminderManager.currentDate))
-                                        .frame(maxWidth: geo.size.width, alignment: .center)
-                                    }
-                                    .padding(.bottom, 10)
-                                }
                             }
-                            // Extension live activity sneak peek
-
+                        }
+                        if let reminder = visibleReminderBanner {
+                            GeometryReader { geo in
+                                let chipColor = Color(nsColor: reminder.event.calendar.color)
+                                    .ensureMinimumBrightness(factor: 0.7)
+                                let title = reminder.event.title.isEmpty ? "Upcoming Reminder" : reminder.event.title
+                                HStack(spacing: 6) {
+                                    RoundedRectangle(cornerRadius: 2)
+                                        .fill(chipColor)
+                                        .frame(width: 8, height: 12)
+                                    Text(title)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                        .layoutPriority(0)
+                                    Text("• " + reminderSneakPeekTiming(for: reminder, now: reminderManager.currentDate))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .layoutPriority(1)
+                                }
+                                .font(.system(size: 13))
+                                .foregroundStyle(reminderColor(for: reminder, now: reminderManager.currentDate))
+                                .frame(maxWidth: geo.size.width, alignment: .center)
+                            }
+                            .padding(.bottom, 10)
                         }
                     }
                 }
@@ -1059,7 +1100,7 @@ struct ContentView: View {
         let notchContentHeight = max(0, vm.effectiveClosedNotchHeight - 12)
         let wingBaseWidth = max(0, vm.effectiveClosedNotchHeight - 12 + gestureProgress / 2)
         let rawCenterBaseWidth = vm.closedNotchSize.width + (isHovering ? 8 : 0)
-        let centerBaseWidth = max(rawCenterBaseWidth, 96)
+        let centerBaseWidth = max(rawCenterBaseWidth, ClosedNotchActivityLayout.minimumCenterWidth)
         let inlineSneakPeekActive =
             (coordinator.expandingView.show && (coordinator.expandingView.type == .music)
                 && NotchConfiguration.enableSneakPeek && Defaults[.sneakPeekStyles] == .inline)
@@ -1231,9 +1272,13 @@ struct ContentView: View {
             && !hideFullscreenMedia
     }
 
-    private var closedActivityCellSize: CGFloat { max(18, vm.effectiveClosedNotchHeight - 12) }
+    private var closedActivityLayout: ClosedNotchActivityLayout {
+        ClosedNotchActivityLayout(notchHeight: vm.effectiveClosedNotchHeight)
+    }
+
+    private var closedActivityCellSize: CGFloat { closedActivityLayout.cellSize }
     private var closedActivityGlyphSize: CGFloat { closedActivityCellSize * 0.68 }
-    private var closedActivitySlotGap: CGFloat { max(6, closedActivityCellSize * 0.22) }
+    private var closedActivitySlotGap: CGFloat { closedActivityLayout.slotGap }
 
     private func closedWingCenterOffsets(centerWidth: CGFloat, rowHeight: CGFloat) -> (left: CGFloat, right: CGFloat) {
         let rowWidth = centerWidth + 2 * reminderActivityWingWidth
@@ -1276,8 +1321,7 @@ struct ContentView: View {
     }
 
     private func closedWingWidth(for count: Int) -> CGFloat {
-        let slotCount = CGFloat(max(1, count))
-        return slotCount * closedActivityCellSize + (slotCount + 1) * closedActivitySlotGap
+        closedActivityLayout.wingWidth(for: count)
     }
     private var closedActivityLeftCount: Int { mediaIndicatorItems.count + (closedMediaVisible ? 1 : 0) }
     private var closedShelfCountVisible: Bool {
@@ -1640,7 +1684,7 @@ struct ContentView: View {
             && closedMusicContentEnabled
             && !vm.hideOnClosed
             && !lockScreenManager.isLocked
-            && !isMusicHUDDeferredAfterUnlock
+            && !isShowingUnlockHandoff
             && (!isCurrentScreenExpansionVisible || currentScreenExpansionType == .reminder)
             && (!musicManager.isPlayerIdle || musicManager.bundleIdentifier != nil)
             && !coordinator.firstLaunch
@@ -1948,6 +1992,7 @@ struct ContentView: View {
     #endif
 
     private func shouldFixSizeForSneakPeek() -> Bool {
+        if visibleReminderBanner != nil { return true }
         guard isSneakPeekVisibleOnCurrentScreen else { return false }
         let style = resolvedSneakPeekStyle()
 
@@ -1956,16 +2001,49 @@ struct ContentView: View {
         // Original logic for other types
         let isMusicSneak =
             coordinator.sneakPeek.type == .music && vm.notchState == .closed && !vm.hideOnClosed && style == .standard
-        let isReminderSneak = coordinator.sneakPeek.type == .reminder && !vm.hideOnClosed && style == .standard
         let isOtherSneak =
             coordinator.sneakPeek.type != .music && coordinator.sneakPeek.type != .reminder && vm.notchState == .closed
 
-        return isMusicSneak || isReminderSneak || isOtherSneak
+        return isMusicSneak || isOtherSneak
     }
 
     private func resolvedSneakPeekStyle() -> SneakPeekStyle {
 
         return coordinator.sneakPeek.styleOverride ?? Defaults[.sneakPeekStyles]
+    }
+}
+
+/// Measure the destination at its normal proposal. Animate only the top-anchored
+/// surface so its changing width never rewraps the content used to measure its height.
+private struct UnlockSurfaceLayout: Layout {
+    let start: CGSize
+    var progress: CGFloat
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let content = subviews.first else { return .zero }
+        let target = content.sizeThatFits(proposal)
+        guard progress < 1 else { return target }
+        if progress <= 0 { return start }
+        return CGSize(width: start.width + (target.width - start.width) * progress,
+                      height: start.height + (target.height - start.height) * progress)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: CGPoint(x: bounds.midX, y: bounds.minY), anchor: .top, proposal: proposal)
+    }
+}
+
+private struct UnlockSurfaceSizing: ViewModifier {
+    let handoff: UnlockNotchHandoff?
+
+    func body(content: Content) -> some View {
+        UnlockSurfaceLayout(start: handoff?.surfaceSize ?? .zero, progress: handoff?.isAnimating == false ? 0 : 1) {
+            content
+        }
     }
 }
 

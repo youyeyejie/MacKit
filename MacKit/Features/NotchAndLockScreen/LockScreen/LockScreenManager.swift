@@ -27,9 +27,15 @@ import SwiftUI
 
 enum LockScreenAnimationTimings {
     static let lockExpand: TimeInterval = 0.45
-    static let unlockCollapse: TimeInterval = 0.82
-    static let postUnlockMusicHUDPause: TimeInterval = 1.0
-    static let postUnlockMusicHUDReveal: TimeInterval = 0.34
+    static let unlockHandoffDuration: TimeInterval = 0.34
+}
+
+struct UnlockNotchHandoff: Equatable {
+    let id = UUID()
+    let screenName: String
+    let surfaceSize: CGSize
+    let verticalOffset: CGFloat
+    var isAnimating = false
 }
 
 @MainActor
@@ -42,14 +48,11 @@ class LockScreenManager: ObservableObject {
 
     // MARK: - Published Properties
     @Published var isLocked: Bool = false
-    @Published var isLockIdle: Bool = true
-    @Published var shouldDelayPostUnlockMusicHUD: Bool = false
+    @Published private(set) var unlockHandoff: UnlockNotchHandoff?
     @Published var lastUpdated: Date = .distantPast
 
     // MARK: - Private Properties
-    private var debounceIdleTask: Task<Void, Never>?
-    private var collapseTask: Task<Void, Never>?
-    private var postUnlockMusicHUDTask: Task<Void, Never>?
+    private var unlockHandoffTask: Task<Void, Never>?
     private var lockStatePollTask: Task<Void, Never>?
 
     // MARK: - Helpers
@@ -69,9 +72,7 @@ class LockScreenManager: ObservableObject {
     deinit {
         DistributedNotificationCenter.default().removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
-        debounceIdleTask?.cancel()
-        collapseTask?.cancel()
-        postUnlockMusicHUDTask?.cancel()
+        unlockHandoffTask?.cancel()
         lockStatePollTask?.cancel()
     }
 
@@ -122,13 +123,11 @@ class LockScreenManager: ObservableObject {
 
         // Update state SYNCHRONOUSLY without Task/await to avoid any delay
         lastUpdated = Date()
-        updateIdleState(locked: true)
-        postUnlockMusicHUDTask?.cancel()
-        shouldDelayPostUnlockMusicHUD = false
+        unlockHandoffTask?.cancel()
+        unlockHandoff = nil
 
         // Set locked state immediately without animation wrapper
         isLocked = true
-        collapseTask?.cancel()
 
         viewModel?.closeForLockScreen()
 
@@ -170,56 +169,39 @@ class LockScreenManager: ObservableObject {
         LockSoundPlayer.shared.playUnlockChime()
         LockScreenDisplayContextProvider.shared.refresh(reason: "screen-unlocked")
         lastUpdated = Date()
-        updateIdleState(locked: false)
+        unlockHandoffTask?.cancel()
+        unlockHandoff = LockScreenLiveActivityWindowManager.shared.prepareUnlockHandoff()
         isLocked = false
         stopLockStatePolling()
-        postUnlockMusicHUDTask?.cancel()
-        shouldDelayPostUnlockMusicHUD = Defaults[.enableLockScreenLiveActivity]
 
-        if shouldDelayPostUnlockMusicHUD {
-            postUnlockMusicHUDTask = Task { [weak self] in
-                try? await Task.sleep(
-                    for: .seconds(
-                        LockScreenAnimationTimings.unlockCollapse
-                            + LockScreenAnimationTimings.postUnlockMusicHUDPause
-                    )
-                )
-                guard let self = self, !Task.isCancelled else { return }
-                await MainActor.run {
-                    if !self.isLocked {
-                        withAnimation(
-                            .spring(
-                                response: LockScreenAnimationTimings.postUnlockMusicHUDReveal,
-                                dampingFraction: 0.88,
-                                blendDuration: 0.08
-                            )
-                        ) {
-                            self.shouldDelayPostUnlockMusicHUD = false
-                        }
-                    }
-                }
-            }
-        }
-
-        // Hide panel window immediately and synchronously
-        print("[\(timestamp())] LockScreenManager: 🚪 Hiding panel window")
         LockScreenPanelManager.shared.hidePanel()
-        LockScreenLiveActivityWindowManager.shared.showUnlockAndScheduleHide()
         LockScreenWeatherManager.shared.hideWeatherWidget()
+        if coordinator.expandingView.show && coordinator.expandingView.type == .lockScreen {
+            coordinator.toggleExpandingView(status: false, type: .lockScreen)
+        }
+        AtollAppDelegate.shared?.restoreDesktopNotchAfterUnlock()
 
-        // Update state immediately
-        if Defaults[.enableLockScreenLiveActivity] {
-            collapseTask?.cancel()
-            collapseTask = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(LockScreenAnimationTimings.unlockCollapse))
-                guard let self = self, !Task.isCancelled else { return }
-                await MainActor.run {
-                    self.coordinator.toggleExpandingView(status: false, type: .lockScreen)
-                }
+        // A disabled desktop island or a disconnected display cannot report layout.
+        if let id = unlockHandoff?.id {
+            unlockHandoffTask = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                self?.beginUnlockTransition(id: id)
             }
         }
+    }
 
-        print("[\(self.timestamp())] LockScreenManager: ✅ Lock screen deactivated")
+    func beginUnlockTransition(id: UUID) {
+        guard !isLocked, var handoff = unlockHandoff, handoff.id == id, !handoff.isAnimating else { return }
+        unlockHandoffTask?.cancel()
+        unlockHandoffTask = nil
+        LockScreenLiveActivityWindowManager.shared.hideImmediately()
+        handoff.isAnimating = true
+        withAnimation(.smooth(duration: LockScreenAnimationTimings.unlockHandoffDuration)) {
+            unlockHandoff = handoff
+        } completion: { [weak self] in
+            guard self?.unlockHandoff?.id == id else { return }
+            self?.unlockHandoff = nil
+        }
     }
 
     // MARK: - Lock State Polling
@@ -261,31 +243,7 @@ class LockScreenManager: ObservableObject {
         lockStatePollTask = nil
     }
 
-    // MARK: - Idle State Management
 
-    /// Copy EXACT logic from ScreenRecordingManager
-    private func updateIdleState(locked: Bool) {
-        if locked {
-            isLockIdle = false
-            debounceIdleTask?.cancel()
-        } else {
-            debounceIdleTask?.cancel()
-            debounceIdleTask = Task { [weak self] in
-                // Keep the lock live activity mounted until the collapse animation finishes,
-                // otherwise the content disappears before the island fully closes.
-                let idleDelay = LockScreenAnimationTimings.unlockCollapse
-                try? await Task.sleep(for: .seconds(idleDelay))
-                guard let self = self, !Task.isCancelled else { return }
-                await MainActor.run {
-                    if self.lastUpdated.timeIntervalSinceNow < -idleDelay {
-                        withAnimation(.smooth(duration: 0.3)) {
-                            self.isLockIdle = !self.isLocked
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 // MARK: - Extensions

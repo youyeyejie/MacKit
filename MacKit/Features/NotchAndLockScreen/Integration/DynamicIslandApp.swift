@@ -214,13 +214,10 @@ class AtollAppDelegate: NSObject, NSApplicationDelegate {
         hideWindowsForLock()
     }
 
-    @objc func onScreenUnlocked(_: Notification) {
-        print("Screen unlocked")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            guard let self = self else { return }
-            self.restoreWindowsAfterLock()
-            self.adjustWindowPosition(changeAlpha: true)
-        }
+    func restoreDesktopNotchAfterUnlock() {
+        guard windowsHiddenForLock else { return }
+        adjustWindowPosition()
+        restoreWindowsAfterLock()
     }
 
     private func hideWindowsForLock() {
@@ -228,6 +225,7 @@ class AtollAppDelegate: NSObject, NSApplicationDelegate {
         windowsHiddenForLock = true
 
         if Defaults[.showOnAllDisplays] {
+            viewModels.values.forEach { $0.closeForLockScreen() }
             for window in windows.values {
                 window.alphaValue = 0
                 window.orderOut(nil)
@@ -616,9 +614,6 @@ class AtollAppDelegate: NSObject, NSApplicationDelegate {
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(onScreenLocked(_:)),
             name: NSNotification.Name(rawValue: "com.apple.screenIsLocked"), object: nil)
-        DistributedNotificationCenter.default().addObserver(
-            self, selector: #selector(onScreenUnlocked(_:)),
-            name: NSNotification.Name(rawValue: "com.apple.screenIsUnlocked"), object: nil)
 
         if !Defaults[.showOnAllDisplays] {
             let viewModel = self.vm

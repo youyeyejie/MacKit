@@ -28,14 +28,12 @@ class LockScreenLiveActivityWindowManager {
 
     private var window: NSWindow?
     private var hasDelegated = false
-    private var hideTask: Task<Void, Never>?
     private var hostingView: NSHostingView<LockScreenLiveActivityOverlay>?
     private let overlayModel = LockScreenLiveActivityOverlayModel()
     private let overlayAnimator = LockIconAnimator(initiallyLocked: LockScreenManager.shared.isLocked)
     private weak var viewModel: DynamicIslandViewModel?
     private var screenChangeObserver: NSObjectProtocol?
     private var workspaceObservers: [NSObjectProtocol] = []
-    private var currentNotchSize: CGSize?
 
     /// Whether the target screen uses Dynamic Island (pill) mode.
     private var isDynamicIslandMode: Bool {
@@ -58,13 +56,11 @@ class LockScreenLiveActivityWindowManager {
     }
 
     private func windowSize(for notchSize: CGSize) -> CGSize {
-        let indicatorWidth = max(0, notchSize.height - 12)
-        let horizontalPadding = isDynamicIslandMode ? 8 : cornerRadiusInsets.closed.bottom
         let topOffset: CGFloat = isDynamicIslandMode ? dynamicIslandTopOffset : 0
-
-        let totalWidth = notchSize.width + (indicatorWidth * 2) + (horizontalPadding * 2)
-
-        return CGSize(width: totalWidth, height: notchSize.height + topOffset)
+        return CGSize(
+            width: ClosedNotchActivityLayout.singleIndicatorWidth(for: notchSize),
+            height: notchSize.height + topOffset
+        )
     }
 
     func refreshPositionForOffsets() {
@@ -123,7 +119,7 @@ class LockScreenLiveActivityWindowManager {
         }
 
         var notchSize = viewModel.closedNotchSize
-        if notchSize.width <= 0 || notchSize.height <= 0 {
+        if viewModel.screen != screen.localizedName || notchSize.width <= 0 || notchSize.height <= 0 {
             notchSize = getClosedNotchSize(screen: screen.localizedName)
         }
 
@@ -168,8 +164,6 @@ class LockScreenLiveActivityWindowManager {
                 isDynamicIslandMode: isDynamicIslandMode)
         }
 
-        currentNotchSize = context.notchSize
-
         print("[\(timestamp())] LockScreenLiveActivityWindowManager: realigned window due to \(reason)")
     }
 
@@ -212,15 +206,12 @@ class LockScreenLiveActivityWindowManager {
         window.orderFrontRegardless()
         window.alphaValue = 1
 
-        currentNotchSize = notchSize
     }
 
     func showLocked() {
-        hideTask?.cancel()
         guard let context = lockContext() else { return }
 
-        let collapsedScale = LockScreenLiveActivityOverlay.collapsedScale(
-            for: context.notchSize, isDynamicIslandMode: isDynamicIslandMode)
+        let collapsedScale = LockScreenLiveActivityOverlay.collapsedScale(for: context.notchSize)
 
         overlayAnimator.update(isLocked: true)
         overlayModel.scale = collapsedScale
@@ -229,7 +220,7 @@ class LockScreenLiveActivityWindowManager {
         present(notchSize: context.notchSize, on: context.screen)
 
         DispatchQueue.main.async {
-            withAnimation(.spring(response: 0.45, dampingFraction: 0.82)) {
+            withAnimation(.spring(response: LockScreenAnimationTimings.lockExpand, dampingFraction: 0.82)) {
                 self.overlayModel.scale = 1
             }
             withAnimation(.easeOut(duration: 0.18)) {
@@ -240,61 +231,26 @@ class LockScreenLiveActivityWindowManager {
         print("[\(timestamp())] LockScreenLiveActivityWindowManager: showing locked state")
     }
 
-    func showUnlockAndScheduleHide() {
-        hideTask?.cancel()
-        guard let context = lockContext() else { return }
-
-        overlayModel.scale = 1
-        overlayModel.opacity = 1
-
-        present(notchSize: context.notchSize, on: context.screen)
+    func prepareUnlockHandoff() -> UnlockNotchHandoff? {
+        guard Defaults[.notchEnabled], Defaults[.enableLockScreenLiveActivity],
+            let window, window.isVisible, let screen = window.screen
+        else {
+            hideImmediately()
+            return nil
+        }
 
         overlayAnimator.update(isLocked: false)
-
-        hideTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(LockScreenAnimationTimings.unlockCollapse))
-            guard let self, !Task.isCancelled else { return }
-            await MainActor.run {
-                self.hideWithAnimation()
-            }
-        }
+        let topOffset: CGFloat = isDynamicIslandModeForScreen(screen) ? dynamicIslandTopOffset : 0
+        return UnlockNotchHandoff(
+            screenName: screen.localizedName,
+            surfaceSize: CGSize(width: window.frame.width, height: max(0, window.frame.height - topOffset)),
+            verticalOffset: screen.frame.maxY - window.frame.maxY
+        )
     }
 
     func hideImmediately() {
-        hideTask?.cancel()
-        hideTask = nil
-
-        hideWithAnimation()
-    }
-
-    private func hideWithAnimation() {
-        guard let window else { return }
-
-        let targetScale: CGFloat
-        if let notchSize = currentNotchSize {
-            targetScale = LockScreenLiveActivityOverlay.collapsedScale(
-                for: notchSize, isDynamicIslandMode: isDynamicIslandMode)
-        } else {
-            targetScale = 0.7
-        }
-
-        withAnimation(.smooth(duration: LockScreenAnimationTimings.unlockCollapse)) {
-            overlayModel.opacity = 0
-            overlayModel.scale = targetScale
-        }
-
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = LockScreenAnimationTimings.unlockCollapse
-            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            window.animator().alphaValue = 0
-        }
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + LockScreenAnimationTimings.unlockCollapse + 0.02) {
-            window.orderOut(nil)
-            self.currentNotchSize = nil
-        }
-
-        print("[\(timestamp())] LockScreenLiveActivityWindowManager: HUD hidden")
+        window?.orderOut(nil)
+        window?.alphaValue = 0
     }
 
     func configure(viewModel: DynamicIslandViewModel) {

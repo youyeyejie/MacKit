@@ -41,13 +41,17 @@ final class ReminderLiveActivityManager: ObservableObject {
     static let listBottomPadding: CGFloat = 10
     static let baselineMinimalisticBottomPadding: CGFloat = 3
 
-    @Published private(set) var activeReminder: ReminderEntry?
+    @Published private(set) var activeReminder: ReminderEntry? {
+        didSet { if activeReminder == nil { hideReminderBanner() } }
+    }
+    @Published private(set) var showsReminderBanner = false
     @Published private(set) var currentDate: Date = Date()
     @Published private(set) var upcomingEntries: [ReminderEntry] = []
     @Published private(set) var activeWindowReminders: [ReminderEntry] = []
 
     private let logger: os.Logger = os.Logger(subsystem: "com.ebullioscopic.Atoll", category: "ReminderLiveActivity")
 
+    private var reminderBannerTask: Task<Void, Never>?
     private var nextReminder: ReminderEntry?
     private var cancellables = Set<AnyCancellable>()
     private var tickerTask: Task<Void, Never>? { didSet { oldValue?.cancel() } }
@@ -238,6 +242,7 @@ final class ReminderLiveActivityManager: ObservableObject {
     }
 
     private func pauseReminderActivityForLock() {
+        hideReminderBanner()
         Logger.log("Pausing reminder activity for lock", category: .lifecycle)
         tickerTask = nil
         evaluationTask?.cancel()
@@ -354,6 +359,23 @@ final class ReminderLiveActivityManager: ObservableObject {
         return entries.sorted { $0.triggerDate < $1.triggerDate }
     }
 
+    private func showReminderBanner(for duration: TimeInterval) {
+        reminderBannerTask?.cancel()
+        withAnimation(.smooth(duration: 0.3)) { showsReminderBanner = true }
+        reminderBannerTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(duration)) } catch { return }
+            self?.hideReminderBanner()
+        }
+    }
+
+    private func hideReminderBanner() {
+        reminderBannerTask?.cancel()
+        reminderBannerTask = nil
+        if showsReminderBanner {
+            withAnimation(.smooth(duration: 0.3)) { showsReminderBanner = false }
+        }
+    }
+
     private func clearActiveReminderState() {
         nextReminder = nil
         if activeReminder != nil {
@@ -459,13 +481,7 @@ final class ReminderLiveActivityManager: ObservableObject {
             }
             if activeReminder != entry {
                 activeReminder = entry
-                DynamicIslandViewCoordinator.shared.toggleSneakPeek(
-                    status: true,
-                    type: .reminder,
-                    duration: Defaults[.reminderSneakPeekDuration],
-                    value: 0,
-                    icon: ReminderLiveActivityManager.standardIconName
-                )
+                showReminderBanner(for: Defaults[.reminderSneakPeekDuration])
                 hasShownCriticalSneakPeek = false
             }
 
@@ -476,13 +492,7 @@ final class ReminderLiveActivityManager: ObservableObject {
                     if !hasShownCriticalSneakPeek {
                         let displayDuration = min(criticalWindow, max(timeRemaining - 2, 0))
                         if displayDuration > 0 {
-                            DynamicIslandViewCoordinator.shared.toggleSneakPeek(
-                                status: true,
-                                type: .reminder,
-                                duration: displayDuration,
-                                value: 0,
-                                icon: ReminderLiveActivityManager.criticalIconName
-                            )
+                            showReminderBanner(for: displayDuration)
                             hasShownCriticalSneakPeek = true
                         }
                     }

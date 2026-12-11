@@ -140,6 +140,26 @@ let cornerRadiusInsets: (opened: (top: CGFloat, bottom: CGFloat), closed: (top: 
 let minimalisticCornerRadiusInsets: (opened: (top: CGFloat, bottom: CGFloat), closed: (top: CGFloat, bottom: CGFloat)) =
     (opened: (top: 35, bottom: 35), closed: cornerRadiusInsets.closed)
 
+struct ClosedNotchActivityLayout {
+    static let horizontalPadding = cornerRadiusInsets.closed.bottom
+    static let minimumCenterWidth: CGFloat = 96
+
+    let notchHeight: CGFloat
+
+    var cellSize: CGFloat { max(18, notchHeight - 12) }
+    var slotGap: CGFloat { max(6, cellSize * 0.22) }
+
+    func wingWidth(for count: Int = 1) -> CGFloat {
+        let slots = CGFloat(max(1, count))
+        return slots * cellSize + (slots + 1) * slotGap
+    }
+
+    static func singleIndicatorWidth(for notchSize: CGSize) -> CGFloat {
+        let layout = Self(notchHeight: notchSize.height)
+        return max(minimumCenterWidth, notchSize.width) + 2 * (layout.wingWidth() + horizontalPadding)
+    }
+}
+
 // MARK: - Terminal tab clip (notch surface)
 
 /// Padding on the terminal block inside the notch. Inner corner radius = outer shell radius on that edge, minus the matching edge padding.
