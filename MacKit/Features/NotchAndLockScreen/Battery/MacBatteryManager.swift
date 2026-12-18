@@ -17,6 +17,7 @@
  */
 
 import Foundation
+import IOKit
 import IOKit.ps
 
 /// Lightweight helper for querying macOS battery charging status and ETA.
@@ -25,63 +26,58 @@ final class MacBatteryManager {
 
     private init() {}
 
-    struct BatteryStatus {
-        let timeRemainingMinutes: Int?
-        let isCharging: Bool
-        let percentage: Int?
+    func currentStatus() -> BatteryInfo? {
+        guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+            let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef]
+        else { return nil }
+
+        for source in sources {
+            guard let description = IOPSGetPowerSourceDescription(snapshot, source)?.takeUnretainedValue()
+                as? [String: Any] else { continue }
+            guard description[kIOPSTypeKey] as? String == kIOPSInternalBatteryType else { continue }
+            let hardware = description[kIOPSPowerSourceStateKey] as? String == kIOPSACPowerValue
+                ? chargingSignals() : nil
+            return Self.batteryInfo(from: description, hardware: hardware)
+        }
+        return nil
     }
 
-    func currentStatus() -> BatteryStatus {
-        guard let sourcesInfo = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-            let sourcesList = IOPSCopyPowerSourcesList(sourcesInfo)?.takeRetainedValue() as? [CFTypeRef]
-        else {
-            return BatteryStatus(timeRemainingMinutes: nil, isCharging: false, percentage: nil)
-        }
-
-        for source in sourcesList {
-            guard
-                let description = IOPSGetPowerSourceDescription(sourcesInfo, source)?.takeUnretainedValue()
-                    as? [String: Any],
-                let type = description[kIOPSTypeKey] as? String,
-                type == kIOPSInternalBatteryType
-            else {
-                continue
-            }
-
-            let isCharging = description[kIOPSIsChargingKey] as? Bool ?? false
-            let timeRemaining = description[kIOPSTimeToFullChargeKey] as? Int
-            let currentCapacity = description[kIOPSCurrentCapacityKey] as? Int
-            let maxCapacity = description[kIOPSMaxCapacityKey] as? Int
-
-            let percentage: Int?
-            if let current = currentCapacity, let max = maxCapacity, max > 0 {
-                percentage = (current * 100) / max
-            } else {
-                percentage = nil
-            }
-
-            return BatteryStatus(
-                timeRemainingMinutes: timeRemaining,
-                isCharging: isCharging,
-                percentage: percentage
-            )
-        }
-
-        return BatteryStatus(timeRemainingMinutes: nil, isCharging: false, percentage: nil)
+    private func chargingSignals() -> [String: Any]? {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+        guard service != IO_OBJECT_NULL else { return nil }
+        defer { IOObjectRelease(service) }
+        var properties: Unmanaged<CFMutableDictionary>?
+        guard IORegistryEntryCreateCFProperties(service, &properties, kCFAllocatorDefault, 0) == KERN_SUCCESS
+        else { return nil }
+        return properties?.takeRetainedValue() as? [String: Any]
     }
 
-    func formattedTimeToFullCharge() -> String? {
-        let status = currentStatus()
-        guard status.isCharging, let minutes = status.timeRemainingMinutes, minutes > 0 else {
-            return nil
-        }
+    static func batteryInfo(from description: [String: Any], hardware: [String: Any]? = nil) -> BatteryInfo? {
+        guard description[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
+            let current = description[kIOPSCurrentCapacityKey] as? Float,
+            let maximum = description[kIOPSMaxCapacityKey] as? Float,
+            maximum > 0, current >= 0, current <= maximum,
+            let source = description[kIOPSPowerSourceStateKey] as? String,
+            source == kIOPSACPowerValue || source == kIOPSBatteryPowerValue,
+            let charging = description[kIOPSIsChargingKey] as? Bool
+        else { return nil }
 
-        let hours = minutes / 60
-        let remainingMinutes = minutes % 60
-
-        if hours > 0 {
-            return "\(hours)h \(remainingMinutes)m"
-        }
-        return "\(remainingMinutes)m"
+        let pluggedIn = source == kIOPSACPowerValue
+        let finishing = description[kIOPSIsFinishingChargeKey] as? Bool ?? false
+        // IOPS and the battery controller may update at different times when a limit is lifted.
+        // Negative current can be exposed as an unsigned, two's-complement number.
+        let currentMA = (hardware?["InstantAmperage"] as? NSNumber)?.int32Value ?? 0
+        let controllerCharging = hardware?["ExternalConnected"] as? Bool == true
+            && (hardware?["IsCharging"] as? Bool == true || currentMA > 0)
+        let isCharging = pluggedIn && current < maximum && (charging || finishing || controllerCharging)
+        let minutes = description[kIOPSTimeToFullChargeKey] as? Int ?? 0
+        return BatteryInfo(
+            isPluggedIn: pluggedIn,
+            isCharging: isCharging,
+            currentCapacity: current * 100 / maximum,
+            maxCapacity: 100,
+            isInLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+            timeToFullCharge: isCharging ? max(0, minutes) : 0
+        )
     }
 }

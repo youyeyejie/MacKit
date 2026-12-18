@@ -51,11 +51,9 @@ class BatteryActivityManager {
         case error(description: String)
     }
 
-    enum BatteryError: Error {
-        case powerSourceUnavailable
-        case batteryInfoUnavailable(String)
-        case batteryParameterMissing(String)
-    }
+    private var pendingState: BatteryInfo.PowerState?
+    private var confirmation: DispatchWorkItem?
+    private var directPowerCheck: Task<Void, Never>?
 
     private let defaultBatteryInfo = BatteryInfo(
         isPluggedIn: false,
@@ -99,13 +97,13 @@ class BatteryActivityManager {
             return
         }
         batterySource = powerSource
-        CFRunLoopAddSource(CFRunLoopGetCurrent(), powerSource, .defaultMode)
+        CFRunLoopAddSource(CFRunLoopGetMain(), powerSource, .commonModes)
     }
 
     /// Stops monitoring battery changes
     private func stopMonitoring() {
         if let powerSource = batterySource {
-            CFRunLoopRemoveSource(CFRunLoopGetCurrent(), powerSource, .defaultMode)
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), powerSource, .commonModes)
             batterySource = nil
         }
     }
@@ -121,11 +119,52 @@ class BatteryActivityManager {
         }
     }
 
-    /// Notifies the observers of battery changes
-    /// Checks for changes in battery status and notifies observers
     private func notifyBatteryChanges() {
-        let batteryInfo = getBatteryInfo()
+        DispatchQueue.main.async { [weak self] in self?.sampleBattery() }
+    }
 
+    private func sampleBattery(confirming expected: BatteryInfo.PowerState? = nil, retries: Int = 2) {
+        if let expected, pendingState != expected { return }
+        guard let info = MacBatteryManager.shared.currentStatus() else {
+            if let expected {
+                if retries > 0 {
+                    scheduleConfirmation(of: expected, after: 1, retries: retries - 1)
+                } else {
+                    pendingState = nil
+                    confirmation = nil
+                }
+            }
+            return
+        }
+
+        let state = info.powerState
+        if let previousBatteryInfo, previousBatteryInfo.powerState != state,
+            state != expected, state == .direct {
+            // A newly connected adapter may report AC before charging starts.
+            // Repeated notifications for the same pending state must not restart the wait.
+            if pendingState != state {
+                scheduleConfirmation(of: state, after: 2.5)
+            }
+            return
+        }
+        confirmation?.cancel()
+        confirmation = nil
+        pendingState = nil
+        publish(info)
+    }
+
+    private func scheduleConfirmation(of state: BatteryInfo.PowerState, after delay: TimeInterval, retries: Int = 2) {
+        confirmation?.cancel()
+        pendingState = state
+        let work = DispatchWorkItem { [weak self] in self?.sampleBattery(confirming: state, retries: retries) }
+        confirmation = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func publish(_ batteryInfo: BatteryInfo) {
+        if previousBatteryInfo?.powerState != batteryInfo.powerState {
+            monitorDirectPower(batteryInfo)
+        }
         // Check for changes
         if let previousInfo = previousBatteryInfo {
             // Usar la función auxiliar para cada propiedad
@@ -165,10 +204,7 @@ class BatteryActivityManager {
                 eventGenerator: { .maxCapacityChanged(capacity: $0) }
             )
 
-            if previousInfo.isPluggedIn != batteryInfo.isPluggedIn
-                || previousInfo.isCharging != batteryInfo.isCharging
-                || (!previousInfo.isChargeComplete && batteryInfo.isChargeComplete)
-            {
+            if previousInfo.powerState != batteryInfo.powerState {
                 enqueueNotification(.powerStatusChanged(info: batteryInfo))
             }
         } else {
@@ -207,90 +243,30 @@ class BatteryActivityManager {
     /// Initializes the battery information when the manager starts
     /// - Returns: Current battery information
     func initializeBatteryInfo() -> BatteryInfo {
-        previousBatteryInfo = getBatteryInfo()
-        guard let batteryInfo = previousBatteryInfo else {
-            return BatteryInfo(
-                isPluggedIn: false,
-                isCharging: false,
-                currentCapacity: 0,
-                maxCapacity: 0,
-                isInLowPowerMode: false,
-                timeToFullCharge: 0
-            )
+        if previousBatteryInfo == nil {
+            previousBatteryInfo = MacBatteryManager.shared.currentStatus()
+            if let previousBatteryInfo { monitorDirectPower(previousBatteryInfo) }
         }
-        return batteryInfo
+        return previousBatteryInfo ?? defaultBatteryInfo
     }
 
-    /// Get the current battery information
-    /// - Returns: The current battery information
-    private func getBatteryInfo() -> BatteryInfo {
-        do {
-            // Get power source information
-            guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue() else {
-                throw BatteryError.powerSourceUnavailable
+    // Lifting a charge limit need not change the power source or battery percentage.
+    // Check during the banner, then less frequently while the adapter stays connected.
+    private func monitorDirectPower(_ info: BatteryInfo) {
+        directPowerCheck?.cancel()
+        directPowerCheck = nil
+        guard info.powerState == .direct else { return }
+        directPowerCheck = Task { @MainActor [weak self] in
+            var fastChecks = 8
+            while !Task.isCancelled {
+                let interval: Duration = fastChecks > 0 ? .milliseconds(500) : .seconds(5)
+                do { try await Task.sleep(for: interval) } catch { return }
+                guard let self, self.previousBatteryInfo?.powerState == .direct else { return }
+                if fastChecks > 0 { fastChecks -= 1 }
+                if let latest = MacBatteryManager.shared.currentStatus(), latest.powerState != .direct {
+                    self.sampleBattery()
+                }
             }
-
-            guard let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef],
-                !sources.isEmpty
-            else {
-                throw BatteryError.batteryInfoUnavailable("No power sources available")
-            }
-
-            let source = sources.first!
-
-            guard
-                let description = IOPSGetPowerSourceDescription(snapshot, source)?.takeUnretainedValue()
-                    as? [String: Any]
-            else {
-                throw BatteryError.batteryInfoUnavailable("Could not get power source description")
-            }
-
-            // Extract required battery parameters with error handling
-            guard let currentCapacity = description[kIOPSCurrentCapacityKey] as? Float else {
-                throw BatteryError.batteryParameterMissing("Current capacity")
-            }
-
-            guard let maxCapacity = description[kIOPSMaxCapacityKey] as? Float else {
-                throw BatteryError.batteryParameterMissing("Max capacity")
-            }
-
-            guard let isCharging = description["Is Charging"] as? Bool else {
-                throw BatteryError.batteryParameterMissing("Charging state")
-            }
-
-            guard let powerSource = description[kIOPSPowerSourceStateKey] as? String else {
-                throw BatteryError.batteryParameterMissing("Power source state")
-            }
-
-            // Create battery info with the extracted parameters
-            var batteryInfo = BatteryInfo(
-                isPluggedIn: powerSource == kIOPSACPowerValue,
-                isCharging: isCharging,
-                currentCapacity: currentCapacity,
-                maxCapacity: maxCapacity,
-                isInLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
-                timeToFullCharge: 0
-            )
-
-            // Optional parameters
-            if let timeToFullCharge = description[kIOPSTimeToFullChargeKey] as? Int {
-                batteryInfo.timeToFullCharge = timeToFullCharge
-            }
-
-            return batteryInfo
-
-        } catch BatteryError.powerSourceUnavailable {
-            print("⚠️ Error: Power source information unavailable")
-            return defaultBatteryInfo
-        } catch BatteryError.batteryInfoUnavailable(let reason) {
-            print("⚠️ Error: Battery information unavailable - \(reason)")
-            return defaultBatteryInfo
-        } catch BatteryError.batteryParameterMissing(let parameter) {
-            print("⚠️ Error: Battery parameter missing - \(parameter)")
-            return defaultBatteryInfo
-        } catch {
-            print("⚠️ Error: Unexpected error getting battery info - \(error.localizedDescription)")
-            return defaultBatteryInfo
         }
     }
 
@@ -323,14 +299,11 @@ class BatteryActivityManager {
     /// Determines if the device has a battery
     /// - Returns: True if the computer has a battery, false otherwhise
     func hasBattery() -> Bool {
-        guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue() else { return false }
-        guard let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef] else {
-            return false
-        }
-        return !sources.isEmpty
+        MacBatteryManager.shared.currentStatus() != nil
     }
 
     deinit {
+        directPowerCheck?.cancel()
         stopMonitoring()
         NotificationCenter.default.removeObserver(self)
     }
@@ -346,7 +319,11 @@ struct BatteryInfo {
     var isInLowPowerMode: Bool
     var timeToFullCharge: Int
 
-    var isChargeComplete: Bool {
-        isPluggedIn && (!isCharging || currentCapacity >= 100)
+    enum PowerState { case battery, charging, direct, full }
+
+    var powerState: PowerState {
+        guard isPluggedIn else { return .battery }
+        if currentCapacity >= 100 { return .full }
+        return isCharging ? .charging : .direct
     }
 }

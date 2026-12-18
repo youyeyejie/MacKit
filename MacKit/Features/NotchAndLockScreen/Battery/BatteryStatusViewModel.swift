@@ -145,8 +145,12 @@ class BatteryStatusViewModel: ObservableObject {
 
         case .powerStatusChanged(let info):
             updateBatteryInfo(info)
-            let kind: BatteryTemporaryHUDKind = !info.isPluggedIn
-                ? .batteryPower : (info.isChargeComplete ? .fullBattery : .charging)
+            let kind: BatteryTemporaryHUDKind
+            switch info.powerState {
+            case .battery: kind = .batteryPower
+            case .charging: kind = .charging
+            case .direct, .full: kind = .fullBattery
+            }
             self.statusText = kind.title(batteryLevel: Int(info.currentCapacity))
             presentTemporaryBatteryHUDIfNeeded(kind: kind)
 
@@ -211,7 +215,13 @@ class BatteryStatusViewModel: ObservableObject {
             isEnabled = Defaults[.showFullBatteryHUD]
         }
 
-        guard force || isEnabled else { return }
+        guard force || isEnabled else {
+            if coordinator.expandingView.show, coordinator.expandingView.type == .battery {
+                activeTemporaryHUDKind = nil
+                coordinator.toggleExpandingView(status: false, type: .battery)
+            }
+            return
+        }
 
         activeTemporaryHUDBatteryLevel = Int(levelBattery)
         activeTemporaryHUDKind = kind

@@ -227,6 +227,7 @@ final class LockScreenWeatherManager: ObservableObject {
 
         let battery = BatteryStatusViewModel.shared
         let batteryPublishers: [AnyPublisher<Void, Never>] = [
+            battery.$levelBattery.map { _ in () }.eraseToAnyPublisher(),
             battery.$isCharging.map { _ in () }.eraseToAnyPublisher(),
             battery.$isPluggedIn.map { _ in () }.eraseToAnyPublisher(),
             battery.$timeToFullCharge.map { _ in () }.eraseToAnyPublisher(),
@@ -384,27 +385,13 @@ final class LockScreenWeatherManager: ObservableObject {
 
     private func makeChargingInfo() -> LockScreenWeatherSnapshot.ChargingInfo? {
         let battery = BatteryStatusViewModel.shared
-        let macStatus = MacBatteryManager.shared.currentStatus()
-
-        let isPluggedIn = battery.isPluggedIn || battery.isCharging
-        let isCharging = macStatus.isCharging || battery.isCharging
-
-        guard isPluggedIn || isCharging else {
-            return nil
-        }
-
-        let rawMinutes =
-            macStatus.timeRemainingMinutes ?? (battery.timeToFullCharge > 0 ? battery.timeToFullCharge : nil)
-        let remaining = (rawMinutes ?? 0) > 0 ? rawMinutes : nil
-
-        let rawLevel = Int(round(Double(battery.levelBattery)))
-        let clampedLevel = min(max(rawLevel, 0), 100)
-
+        guard battery.isPluggedIn else { return nil }
+        let minutes = battery.timeToFullCharge
         return LockScreenWeatherSnapshot.ChargingInfo(
-            minutesRemaining: remaining,
-            isCharging: isCharging,
-            isPluggedIn: isPluggedIn,
-            batteryLevel: isPluggedIn || isCharging ? clampedLevel : nil
+            minutesRemaining: battery.isCharging && minutes > 0 ? minutes : nil,
+            isCharging: battery.isCharging,
+            isPluggedIn: true,
+            batteryLevel: min(max(Int(battery.levelBattery), 0), 100)
         )
     }
 
