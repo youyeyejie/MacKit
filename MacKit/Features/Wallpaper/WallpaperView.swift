@@ -29,8 +29,8 @@ struct WallpaperView: View {
             SettingsRows(title: "动态壁纸") {
                 SettingsRow(title: "选择壁纸") { Button("前往系统设置", action: service.openSettings) }
                 Divider()
-                SettingsRow(title: "恢复动态壁纸", subtitle: "壁纸进程意外退出后，重新连接系统壁纸服务。") {
-                    Button(service.recovering ? "正在恢复…" : "恢复动态壁纸", action: service.recoverWallpaper)
+                SettingsRow(title: "重启动态壁纸") {
+                    Button("重启动态壁纸", action: service.restartWallpaper)
                         .disabled(service.recovering || !service.supported)
                 }
                 Divider()

@@ -154,11 +154,12 @@ struct DynamicIslandArtworkSourceView: View {
 struct MusicPlayerView: View {
     @EnvironmentObject var vm: DynamicIslandViewModel
     let albumArtNamespace: Namespace.ID
+    let artworkSize: CGFloat
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
             AlbumArtView(vm: vm, albumArtNamespace: albumArtNamespace)
-                .frame(width: 132, height: 132)
+                .frame(width: artworkSize, height: artworkSize)
             MusicControlsView(lyricNamespace: albumArtNamespace)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -200,7 +201,7 @@ struct AlbumArtView: View {
         ZStack(alignment: .bottomTrailing) {
 
             albumArtBackground
-                .frame(width: 132, height: 132)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             albumArtButton
         }
@@ -249,11 +250,8 @@ struct AlbumArtView: View {
                     contentMode: .fit
                 )
             }
-            .matchedGeometryEffect(
-                id: "albumArt", in: albumArtNamespace, properties: .frame, anchor: .topLeading,
-                isSource: vm.notchState == .open
-            )
-            .clipped()
+            .matchedGeometryEffect(id: "albumArt", in: albumArtNamespace, properties: .frame)
+            .transition(.identity)
     }
 
     @ViewBuilder
@@ -264,7 +262,10 @@ struct AlbumArtView: View {
                 .scaledToFill()
                 .frame(width: 36, height: 36)
                 .offset(x: -4, y: -4)
-                .transition(.scale.combined(with: .opacity).animation(.bouncy.delay(0.3)))
+                .transition(.asymmetric(
+                    insertion: .scale.combined(with: .opacity).animation(.bouncy.delay(0.3)),
+                    removal: .opacity.animation(.easeOut(duration: 0.1))
+                ))
                 .zIndex(2)
         }
     }
@@ -643,6 +644,7 @@ struct NotchHomeView: View {
     @Default(.showStandardMediaControls) private var showStandardMediaControls
     @Default(.autoHideInactiveNotchMediaPlayer) private var autoHideInactiveNotchMediaPlayer
     let albumArtNamespace: Namespace.ID
+    let artworkBottomInset: CGFloat
 
     /// Whether the music player should actively display (enabled AND has real content).
     private var shouldShowMusicPlayer: Bool {
@@ -655,7 +657,6 @@ struct NotchHomeView: View {
                 mainContent
             }
         }
-        .transition(.opacity.combined(with: .blurReplace))
     }
 
     private var mainContent: some View {
@@ -666,9 +667,11 @@ struct NotchHomeView: View {
             let mediaWidth = hasCalendar ? available * 0.58 : available
             HStack(alignment: .top, spacing: gap) {
                 if shouldShowMusicPlayer {
-                    MusicPlayerView(albumArtNamespace: albumArtNamespace)
-                        .frame(width: mediaWidth, height: geometry.size.height, alignment: .topLeading)
-                        .clipped()
+                    MusicPlayerView(
+                        albumArtNamespace: albumArtNamespace,
+                        artworkSize: max(0, geometry.size.height - artworkBottomInset)
+                    )
+                    .frame(width: mediaWidth, height: geometry.size.height, alignment: .topLeading)
                 }
                 if hasCalendar {
                     Group {

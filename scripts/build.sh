@@ -78,4 +78,18 @@ if [[ "$identity" == - ]]; then
 fi
 codesign --force --options runtime --entitlements Config/MacKit.entitlements --sign "$identity" "$app_path"
 codesign --verify --deep --strict "$app_path"
+
+# The extension is embedded after Xcode registers the host. Refresh the
+# completed Debug bundle for testing and retire only Release products.
+lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+if [[ "$configuration" == Debug ]]; then
+  "$lsregister" -f "$app_path" || print -u2 "Could not register $app_path"
+elif [[ ! -L "$app_path" ]]; then
+  "$lsregister" -u "$app_path" || print -u2 "Could not unregister $app_path"
+  plugin="$app_path/Contents/Extensions/MacKitWallpaper.appex"
+  if /usr/bin/pluginkit -m -A -D -v -i com.mackit.app.wallpaper.extension | grep -Fq -- "$plugin"; then
+    /usr/bin/pluginkit -r "$plugin" || print -u2 "Could not unregister $plugin"
+  fi
+fi
+
 print "Built: $PWD/build/DerivedData/Build/Products/$configuration/MacKit.app"

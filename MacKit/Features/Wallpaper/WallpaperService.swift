@@ -34,7 +34,8 @@ final class WallpaperService {
         reload()
         recovery.statusChanged = { [weak self] active, message in
             self?.recovering = active
-            self?.message = message
+            self?.message = nil
+            if let message { NSLog("WallpaperRecovery: %@", message) }
         }
         recovery.start()
         overview.changed = { [weak self] active in
@@ -124,7 +125,7 @@ final class WallpaperService {
                 self.overview.start()
                 self.saveOptions()
                 Self.notify("libraryChanged")
-                self.message = "壁纸已导入。"
+                self.message = nil
             } catch { self.message = "导入失败：\(error.localizedDescription)" }
         }
     }
@@ -161,7 +162,7 @@ final class WallpaperService {
             if routing.lockedVideoID == video.id { routing.lockedVideoID = nil }
             saveOptions()
             Self.notify("libraryChanged")
-            message = "已移除导入副本，原文件未删除。"
+            message = nil
         } catch { message = "删除失败：\(error.localizedDescription)" }
     }
     func revealLibrary() {
@@ -188,7 +189,11 @@ final class WallpaperService {
             CFNotificationCenterGetDarwinNotifyCenter(),
             CFNotificationName("com.mackit.app.wallpaper.\(suffix)" as CFString), nil, nil, true)
     }
-    func recoverWallpaper() { recovery.recover() }
+
+    func restartWallpaper() {
+        guard supported, !recovering else { return }
+        recovery.recover(.restart)
+    }
 
     func openSettings() {
         guard let url = URL(string: "x-apple.systempreferences:com.apple.Wallpaper-Settings.extension") else { return }

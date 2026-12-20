@@ -294,8 +294,13 @@ struct ContentView: View {
     }
 
     private var openContentBottomPadding: CGFloat {
-        guard vm.notchState == .open else { return 0 }
-        return isIslandMode || coordinator.currentView != .shelf ? 4 : 12
+        vm.notchState == .open ? 4 : 0
+    }
+
+    private var artworkBottomInset: CGFloat {
+        // NotchShape cuts into the horizontal padding at the vertical sidewall.
+        let sideCutout = isIslandMode ? 0 : activeCornerRadiusInsets.opened.top
+        return max(0, notchHorizontalPadding + 12 - sideCutout - openContentBottomPadding)
     }
 
     private var pillTopOffset: CGFloat {
@@ -897,7 +902,7 @@ struct ContentView: View {
                         {
                             MusicLiveActivity(secondary: musicSecondary)
                                 .id("closed-music-live-activity")
-                                .transition(closedLiveActivitySwapTransition)
+                                .transition(.opacity)
                         } else if (!isCurrentScreenExpansionVisible || currentScreenExpansionType == .reminder)
                             && vm.notchState == .closed && reminderManager.isActive && enableReminderLiveActivity
                             && !vm.hideOnClosed
@@ -1027,18 +1032,23 @@ struct ContentView: View {
             }
             ZStack {
                 if vm.notchState == .open {
-                    Group {
-                        switch coordinator.currentView {
-                        case .home:
-                            NotchHomeView(albumArtNamespace: albumArtNamespace)
-                        case .shelf:
-                            NotchShelfView()
-                        case .terminal:
-                            NotchTerminalView()
+                    // Only a tab change should slide the page horizontally.
+                    ZStack {
+                        Group {
+                            switch coordinator.currentView {
+                            case .home:
+                                NotchHomeView(albumArtNamespace: albumArtNamespace, artworkBottomInset: artworkBottomInset)
+                            case .shelf:
+                                NotchShelfView()
+                                    .padding(.bottom, isIslandMode ? 0 : 8)
+                            case .terminal:
+                                NotchTerminalView()
+                            }
                         }
+                        .id(coordinator.currentView)
+                        .transition(tabSwitchTransition)
                     }
-                    .id(coordinator.currentView)
-                    .transition(tabSwitchTransition)
+                    .transition(.opacity)
                 }
             }
             .zIndex(1)
@@ -1129,15 +1139,12 @@ struct ContentView: View {
                 if closedMediaVisible {
                     Image(nsImage: musicManager.albumArt)
                         .resizable().aspectRatio(contentMode: .fit)
-                        .frame(width: closedActivityCellSize, height: closedActivityCellSize)
                         .clipShape(RoundedRectangle(cornerRadius: MusicPlayerImageSizes.cornerRadiusInset.closed))
-                        .matchedGeometryEffect(
-                            id: "albumArt", in: albumArtNamespace, properties: .frame, anchor: .topLeading,
-                            isSource: vm.notchState == .closed
-                        )
+                        .matchedGeometryEffect(id: "albumArt", in: albumArtNamespace, properties: .frame)
+                        .frame(width: closedActivityCellSize, height: closedActivityCellSize)
                         .albumArtFlip(angle: musicManager.flipAngle)
                         .offset(x: closedMediaDragOffset)
-                        .transition(.opacity)
+                        .transition(.identity)
                 }
             }
             .frame(width: leftWingWidth, height: notchContentHeight, alignment: .trailing)
