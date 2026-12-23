@@ -600,7 +600,13 @@ struct ContentView: View {
             .padding(.top, pillTopOffset)
             .offset(x: closedActivityHorizontalOffset)
             .accessibilityIdentifier("AtollNotch")
-            .background(NotchInteractionRegion())
+            .background(NotchInteractionRegion(expandedSize: expandedInteractionSize))
+    }
+
+    private var expandedInteractionSize: CGSize? {
+        guard vm.notchState == .open else { return nil }
+        let size = dynamicNotchSize
+        return CGSize(width: size.width + 24, height: size.height + openContentBottomPadding + pillTopOffset)
     }
 
     private var configuredMainLayout: some View {

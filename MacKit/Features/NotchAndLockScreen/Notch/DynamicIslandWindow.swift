@@ -24,15 +24,32 @@ import Cocoa
 import SwiftUI
 
 class DynamicIslandWindow: NSPanel {
-    private var interactionFrame: NSRect = .zero
+    private weak var interactionRegion: NotchInteractionRegion.RegionView?
     private weak var bongoClickRegion: NSView?
     var onBongoPointerExit: (() -> Void)?
     private var globalPointerMonitor: Any?
     private var localPointerMonitor: Any?
 
-    func updateInteractionFrame(_ frame: NSRect) {
-        interactionFrame = frame
+    func updateInteractionRegion(_ region: NotchInteractionRegion.RegionView) {
+        interactionRegion = region
         updatePointerRouting()
+    }
+
+    private var interactionFrame: NSRect {
+        guard let region = interactionRegion, region.window === self else { return .zero }
+        if let size = region.expandedSize {
+            // The window stays pinned to the screen top while tab changes move its bottom edge.
+            let width = min(frame.width, size.width)
+            let height = min(frame.height, size.height)
+            return NSRect(x: (frame.width - width) / 2, y: frame.height - height,
+                          width: width, height: height)
+        }
+        return region.convert(region.bounds, to: nil)
+    }
+
+    override func setFrame(_ frameRect: NSRect, display flag: Bool) {
+        super.setFrame(frameRect, display: flag)
+        if interactionRegion != nil { updatePointerRouting() }
     }
 
     func containsInteractionPoint(_ point: NSPoint, exitPadding: CGFloat = 0) -> Bool {
@@ -186,11 +203,15 @@ struct BongoClickRegion: NSViewRepresentable {
 
 /// Reports the visible notch, rather than the oversized transparent hosting area.
 struct NotchInteractionRegion: NSViewRepresentable {
+    let expandedSize: CGSize?
+
     func makeNSView(context: Context) -> RegionView { RegionView() }
     func updateNSView(_ view: RegionView, context: Context) {
-        DispatchQueue.main.async { [weak view] in view?.publish() }
+        view.expandedSize = expandedSize
+        view.publish()
     }
     final class RegionView: NSView {
+        var expandedSize: CGSize?
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -202,7 +223,7 @@ struct NotchInteractionRegion: NSViewRepresentable {
         }
         func publish() {
             guard let window = window as? DynamicIslandWindow else { return }
-            window.updateInteractionFrame(convert(bounds, to: nil))
+            window.updateInteractionRegion(self)
         }
     }
 }
