@@ -34,13 +34,37 @@ struct WallpaperView: View {
                         .disabled(service.recovering || !service.supported)
                 }
                 Divider()
+                SettingsRow(title: "过渡方式") {
+                    Picker(
+                        "过渡方式",
+                        selection: Binding(
+                            get: { service.routing.transitionStyle ?? .fade },
+                            set: {
+                                service.routing.transitionStyle = $0
+                                service.saveOptions()
+                            })
+                    ) {
+                        Text("渐变过渡").tag(WallpaperRouting.TransitionStyle.fade)
+                        Text("扩散过渡").tag(WallpaperRouting.TransitionStyle.spread)
+                    }
+                    .frame(minWidth: AppStyle.pickerMinimumWidth).pickerStyle(.menu).labelsHidden().fixedSize()
+                }
+                Divider()
                 CompactSettingsSlider(
                     value: Binding(get: { service.routing.duration }, set: { service.routing.transitionSeconds = $0 }),
                     in: 0...2, step: 0.1, valueText: String(format: "%.1f 秒", service.routing.duration)
                 ) {
-                    Text("壁纸过渡")
+                    Text("过渡时长")
                 } onEditingChanged: { editing in
                     if !editing { service.saveOptions() }
+                }
+                Divider()
+                SettingsRow(
+                    title: "预览过渡",
+                    subtitle: service.videos.count < 2 ? "请先导入至少两张动态壁纸" : "需在系统设置中使用 MacKit 动态壁纸"
+                ) {
+                    Button("切换壁纸", action: service.nextWallpaper)
+                        .disabled(!service.supported || service.videos.count < 2 || service.busy || service.recovering)
                 }
                 Divider()
                 SettingsRow(title: "被遮挡时暂停") {

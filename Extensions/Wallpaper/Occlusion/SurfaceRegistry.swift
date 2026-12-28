@@ -12,6 +12,12 @@ struct HostedSurface: @unchecked Sendable {
     var renderer: VideoRenderer?
     let displayID: UInt32?
     var videoID: String?
+    // A manual preview lasts only for this surface and system selection.
+    var manualVideoID: String?
+    var desktopVideoID: String? {
+        if let manualVideoID, VideoLibrary.shared.entry(for: manualVideoID) != nil { return manualVideoID }
+        return videoID
+    }
     /// Set from the acquire's `isPreview` flag. `hasLiveRenderer(onDisplay:isPreview:)`
     /// filters on it so a preview-first / desktop-second boot doesn't take the desktop
     /// acquire for a switch (which would defer its reply and leave the desktop black).
@@ -118,7 +124,14 @@ final class SurfaceRegistry: Sendable {
 
     /// Record the choice a surface shows after an in-place `switchVideo`.
     func updateVideoID(_ videoID: String?, for key: SurfaceKey) {
-        lock.withLock { $0.surfaces[key]?.videoID = videoID }
+        lock.withLock {
+            $0.surfaces[key]?.videoID = videoID
+            $0.surfaces[key]?.manualVideoID = nil
+        }
+    }
+
+    func setManualVideoID(_ id: String?, for key: SurfaceKey) {
+        lock.withLock { $0.surfaces[key]?.manualVideoID = id }
     }
 
     /// Run `body` for each renderer, outside the lock.
@@ -133,7 +146,7 @@ final class SurfaceRegistry: Sendable {
     func reloadReplacedVideos() {
         let showing = lock.withLock { contents in
             contents.surfaces.values.compactMap { surface in
-                surface.renderer.map { ($0, surface.videoID, surface.destSize, surface.scaleFactor) }
+                surface.renderer.map { ($0, surface.desktopVideoID, surface.destSize, surface.scaleFactor) }
             }
         }
         for (renderer, videoID, destSize, scaleFactor) in showing {

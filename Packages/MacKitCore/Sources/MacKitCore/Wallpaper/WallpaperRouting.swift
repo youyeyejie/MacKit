@@ -3,6 +3,18 @@ import Foundation
 /// Provider selection remains the desktop default; optional overrides are
 /// applied inside the native rendering surface, never by replacing Apple assets.
 struct WallpaperRouting: Codable, Equatable, Sendable {
+    enum TransitionStyle: String, Codable, Sendable {
+        case fade, spread
+
+        // Preserve the other preferences when a saved effect is no longer available.
+        init(from decoder: Decoder) throws {
+            let value = try decoder.singleValueContainer().decode(String.self)
+            self = Self(rawValue: value) ?? .fade
+        }
+    }
+
+    // Older routing files omit the style and use the original crossfade.
+    var transitionStyle: TransitionStyle?
     var lockedVideoID: String?
     var transitionSeconds: Double = 0.6
     var detectionSeconds: Double?

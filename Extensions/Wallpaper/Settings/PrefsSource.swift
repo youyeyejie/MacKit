@@ -14,6 +14,14 @@ enum PrefsSource {
         CFNotificationCenterAddObserver(
             CFNotificationCenterGetDarwinNotifyCenter(),
             nil,
+            { _, _, _, _, _ in Lifecycle.queue.async { MacKitRouting.nextWallpaper() } },
+            "com.mackit.app.wallpaper.nextWallpaper" as CFString,
+            nil,
+            .deliverImmediately,
+        )
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            nil,
             { _, _, _, _, _ in PrefsSource.postCurrent() },
             "com.mackit.app.wallpaper.prefsChanged" as CFString,
             nil,

@@ -11,6 +11,30 @@ enum MacKitRouting {
         else { return WallpaperRouting() }
         return value
     }
+    static func nextWallpaper() {
+        let state = PlaybackStore.snapshot
+        guard !state.screenLocked, !state.displaysAsleep else { return }
+        let ids = VideoLibrary.shared.entries.sorted { $0.dateAdded > $1.dateAdded }.map(\.id)
+        guard ids.count > 1 else { return }
+        let registry = SurfaceRegistry.shared
+        var advanceShuffle = false
+        for key in registry.surfaceKeys {
+            guard let surface = registry.surface(for: key), !surface.isPreview, surface.renderer != nil,
+                (state.surfaces[key]?.mode ?? .default) == .default
+            else { continue }
+            if surface.videoID == shuffleChoiceID {
+                advanceShuffle = true
+                continue
+            }
+            let index = ids.firstIndex { $0 == surface.desktopVideoID } ?? -1
+            let next = ids[(index + 1) % ids.count]
+            registry.setManualVideoID(next == surface.videoID ? nil : next, for: key)
+            apply(key: key, mode: .default)
+        }
+        // The shuffle pick is shared across displays.
+        if advanceShuffle { _ = ShuffleController.shared.skip() }
+    }
+
     static func refreshAll() {
         let state = PlaybackStore.snapshot
         for key in SurfaceRegistry.shared.surfaceKeys {
@@ -29,7 +53,7 @@ enum MacKitRouting {
         let state = PlaybackStore.snapshot
         var mode = key.flatMap { state.surfaces[$0]?.mode } ?? .default
         if state.screenLocked, mode == .default { mode = .locked }
-        let original = key.flatMap { SurfaceRegistry.shared.surface(for: $0)?.videoID } ?? PlaybackStore.currentVideoID
+        let original = key.flatMap { SurfaceRegistry.shared.surface(for: $0)?.desktopVideoID } ?? PlaybackStore.currentVideoID
         let selected = load().choice(mode: mode.description, systemChoice: original, isLocked: state.screenLocked)
         return ShuffleController.shared.resolveChoice(selected).flatMap { VideoLibrary.shared.videoURL(for: $0) }
     }
@@ -56,7 +80,7 @@ enum MacKitRouting {
                 let renderer = surface.renderer
             else { continue }
             let logical = routing.choice(
-                mode: mode.description, systemChoice: surface.videoID, isLocked: PlaybackStore.snapshot.screenLocked)
+                mode: mode.description, systemChoice: surface.desktopVideoID, isLocked: PlaybackStore.snapshot.screenLocked)
             let resolved = ShuffleController.shared.resolveChoice(logical)
             guard let id = resolved, let url = VideoLibrary.shared.videoURL(for: id) else { continue }
             extensionLog(

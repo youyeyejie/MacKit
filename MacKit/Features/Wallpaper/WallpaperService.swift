@@ -190,6 +190,10 @@ final class WallpaperService {
             CFNotificationName("com.mackit.app.wallpaper.\(suffix)" as CFString), nil, nil, true)
     }
 
+    func nextWallpaper() {
+        Self.notify("nextWallpaper")
+    }
+
     func restartWallpaper() {
         guard supported, !recovering else { return }
         recovery.recover(.restart)

@@ -27,6 +27,282 @@ final class VideoRenderer: @unchecked Sendable {
         return $0
     }
 
+    private typealias Selector = @Sendable (PlaybackPolicy) -> URL
+    private let queue = DispatchQueue(label: "video-switch", qos: .userInitiated)
+    private var active: VideoStream
+    private var spare: AVSampleBufferDisplayLayer
+    private var incoming: VideoStream?
+    private var recycling = false
+    private var pending: (url: URL, selector: Selector, reload: Bool)?
+    private var target = SurfaceTarget(policy: .full, ramps: false)
+    private var isRunning = true
+    var timebase: CMTimebase { queue.sync { active.timebase } }
+
+    /// The task feeding this renderer its surface's targets (`PlaybackStore.follow`).
+    private let followTask = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
+
+    static func create(
+        rootLayer: CALayer,
+        videoURL: URL,
+        stillImage: CGImage? = nil,
+    ) async throws -> VideoRenderer {
+        let asset = AVURLAsset(url: videoURL)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        guard let track = tracks.first else {
+            throw CocoaError(
+                .fileReadCorruptFile,
+                userInfo: [
+                    NSLocalizedDescriptionKey: "No video track found in \(videoURL.lastPathComponent)"
+                ])
+        }
+
+        return VideoRenderer(rootLayer: rootLayer, asset: asset, videoTrack: track, stillImage: stillImage)
+    }
+
+    private static func makeLayer(in rootLayer: CALayer) -> AVSampleBufferDisplayLayer {
+        let displayLayer = AVSampleBufferDisplayLayer()
+        displayLayer.videoGravity = .resizeAspectFill
+        displayLayer.anchorPoint = .zero
+        displayLayer.position = .zero
+        displayLayer.bounds = rootLayer.bounds
+        displayLayer.contentsScale = rootLayer.contentsScale
+        // Opaque: the per-surface context fix (each Space/lock surface owns its own
+        // CAContext) is what stops the black, not this layer's opacity. Leaving the
+        // layer non-opaque only adds a per-frame blend against what's behind it, which
+        // makes the layer visibly blink while the compositor rebuilds it during a
+        // switch. Opaque keeps the switch seamless.
+        displayLayer.isOpaque = true
+        // Match Apple's WallpaperExtensionKit: stop the AVSampleBufferDisplayLayer from
+        // painting opaque BLACK before its first frame is composited. On a cold start the
+        // Agent hosts our context the instant we reply, and without this an as-yet-empty
+        // layer flashes black (the residual "black still"). Apple sets this on every AVSBDL.
+        setDisallowsVideoLayerDisplayCompositing(displayLayer, true)
+        return displayLayer
+    }
+
+    // WallpaperAgent hosts the layer tree once. Install both video layers before
+    // handing it the context, but only run a second decoder during a switch.
+    private init(rootLayer: CALayer, asset: AVURLAsset, videoTrack: AVAssetTrack, stillImage: CGImage?) {
+        let layer = Self.makeLayer(in: rootLayer)
+        spare = Self.makeLayer(in: rootLayer)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        spare.opacity = 0
+        rootLayer.addSublayer(spare)
+        rootLayer.addSublayer(layer)
+        active = VideoStream(displayLayer: layer, asset: asset, videoTrack: videoTrack,
+                             debugID: debugID, stillImage: stillImage)
+        CATransaction.commit()
+        CATransaction.flush()
+    }
+
+    func prepareForHosting(stillImage: CGImage?) async {
+        let stream = queue.sync { active }
+        await stream.prepareForHosting(stillImage: stillImage)
+    }
+
+    func start() async {
+        let stream = queue.sync { active }
+        await stream.start()
+    }
+
+    /// Re-frame the video layer to a new destination geometry (points) and backing
+    /// scale, used when a display reconnects at, or switches to, a different
+    /// resolution. The layer fills the root with `resizeAspectFill`, so re-framing it
+    /// to the full bounds is all that's needed. Synchronous, inside an action-free
+    /// flushed transaction, like the acquire path's own layer mutations.
+
+    func resize(to destSize: CGSize, scale: CGFloat) {
+        queue.async { [weak self] in
+            guard let self, self.isRunning else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for layer in [self.active.displayLayer, self.spare] {
+                layer.anchorPoint = .zero
+                layer.position = .zero
+                layer.bounds = CGRect(origin: .zero, size: destSize)
+                layer.contentsScale = scale
+            }
+            CATransaction.commit()
+            CATransaction.flush()
+        }
+    }
+
+    func setVariantSelector(_ selector: @escaping @Sendable (PlaybackPolicy) -> URL) {
+        queue.async { [self] in active.setVariantSelector(selector) }
+    }
+
+    func switchVideo(to url: URL, selector: @escaping @Sendable (PlaybackPolicy) -> URL) {
+        queue.async { [self] in open(url, selector: selector, reload: false) }
+    }
+
+    func reload(to url: URL, selector: @escaping @Sendable (PlaybackPolicy) -> URL) {
+        queue.async { [self] in open(url, selector: selector, reload: true) }
+    }
+
+    private func open(_ url: URL, selector: @escaping Selector, reload: Bool) {
+        guard isRunning else { return }
+        // Coalesce fast switches without reusing a decoder during its async flush.
+        guard incoming == nil, !recycling else {
+            pending = (url, selector, reload)
+            return
+        }
+        if active.url == url, !reload || active.openedFile == FileIdentity(of: url) {
+            active.setVariantSelector(selector)
+            return
+        }
+        let asset = AVURLAsset(url: url)
+        guard let track = VideoStream.loadFirstVideoTrackBlocking(asset) else { return }
+        let stream = VideoStream(displayLayer: spare, asset: asset, videoTrack: track,
+                                 debugID: debugID, stillImage: nil)
+        incoming = stream
+        stream.setVariantSelector(selector)
+        stream.apply(target)
+        // Keep the current movie playing above the new one until decode succeeds.
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        active.displayLayer.zPosition = 1
+        spare.zPosition = 0
+        spare.opacity = 1
+        CATransaction.commit()
+        CATransaction.flush()
+        stream.startForTransition()
+        waitForTransitionFrame(attempts: 120)
+    }
+
+    private func waitForTransitionFrame(attempts: Int) {
+        guard isRunning, let incoming else { return }
+        // Hosted layers can be ready even when pixel readback is unavailable.
+        if spare.isReadyForDisplay {
+            let routing = MacKitRouting.load()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            animateTransition(style: routing.transitionStyle ?? .fade, duration: routing.duration)
+            CATransaction.commit()
+            CATransaction.flush()
+            queue.asyncAfter(deadline: .now() + routing.duration) { [weak self] in
+                guard let self, self.isRunning else { return }
+                let outgoing = self.active
+                self.active = incoming
+                self.spare = outgoing.displayLayer
+                self.recycle(outgoing)
+            }
+        } else if attempts > 0 {
+            queue.asyncAfter(deadline: .now() + 1.0 / 60.0) { [weak self] in
+                self?.waitForTransitionFrame(attempts: attempts - 1)
+            }
+        } else {
+            extensionLog("[Transition] No decoded frame, keeping current video")
+            recycle(incoming)
+        }
+    }
+
+    private func recycle(_ stream: VideoStream) {
+        incoming = nil
+        recycling = true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        spare.opacity = 0
+        spare.mask = nil
+        spare.removeAllAnimations()
+        CATransaction.commit()
+        CATransaction.flush()
+        stream.stop { [weak self] in
+            self?.queue.async { [weak self] in
+                guard let self, self.isRunning else { return }
+                self.recycling = false
+                if let request = self.pending {
+                    self.pending = nil
+                    self.open(request.url, selector: request.selector, reload: request.reload)
+                }
+            }
+        }
+    }
+
+    private func animateTransition(style: WallpaperRouting.TransitionStyle, duration: TimeInterval) {
+        let outgoing = active.displayLayer
+        let size = outgoing.bounds.size
+        guard duration > 0, !outgoing.bounds.isEmpty else {
+            outgoing.opacity = 0
+            return
+        }
+        if style == .fade {
+            outgoing.opacity = 0
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 1
+            fade.toValue = 0
+            fade.duration = duration
+            outgoing.add(fade, forKey: "mackit-crossfade")
+            return
+        }
+
+        let mask = CAGradientLayer()
+        mask.frame = outgoing.bounds
+        mask.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        mask.colors = [0, 0.15, 0.5, 0.85, 1].map { CGColor(gray: 0, alpha: $0) }
+        // The unflipped macOS wallpaper layer has its origin at bottom left.
+        // Equal radii in points keep the feather circular on wide displays.
+        let origin = CGPoint(x: 1, y: 1)
+        let inner: CGFloat = 0.76
+        let radius = hypot(size.width, size.height) / inner
+        func endpoint(_ r: CGFloat) -> CGPoint {
+            CGPoint(x: origin.x + r / size.width, y: origin.y + r / size.height)
+        }
+        mask.type = .radial
+        mask.startPoint = origin
+        mask.endPoint = endpoint(radius)
+        mask.locations = [NSNumber(value: Double(inner)), 0.82, 0.88, 0.94, 1]
+        outgoing.mask = mask
+
+        let animation = CABasicAnimation(keyPath: "endPoint")
+        animation.fromValue = endpoint(1)
+        animation.toValue = mask.endPoint
+        animation.duration = duration
+        animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        mask.add(animation, forKey: "endPoint")
+    }
+
+    /// Adopt the task that feeds this renderer its targets; `stop()` cancels it.
+    func setFollowTask(_ task: Task<Void, Never>) {
+        followTask.withLock {
+            $0?.cancel()
+            $0 = task
+        }
+    }
+
+    func apply(_ target: SurfaceTarget) {
+        queue.async { [self] in
+            guard isRunning else { return }
+            self.target = target
+            active.apply(target)
+            incoming?.apply(target)
+        }
+    }
+
+    func stop() {
+        followTask.withLock {
+            $0?.cancel()
+            $0 = nil
+        }
+        queue.sync {
+            guard isRunning else { return }
+            isRunning = false
+            pending = nil
+            active.stop()
+            incoming?.stop()
+            incoming = nil
+            spare.removeFromSuperlayer()
+            active.displayLayer.removeFromSuperlayer()
+        }
+    }
+}
+
+/// A single movie's decoder, clock and loop readers. The outgoing stream keeps
+/// feeding on its own queue while the next stream loads and starts playing.
+private final class VideoStream: @unchecked Sendable {
+    let debugID: Int
+    let url: URL
+    let openedFile: FileIdentity?
     let displayLayer: AVSampleBufferDisplayLayer
     let timebase: CMTimebase
     private let renderer: AVSampleBufferVideoRenderer
@@ -48,113 +324,13 @@ final class VideoRenderer: @unchecked Sendable {
     /// a reduced-frame-rate variant).
     private var variantSelector: (@Sendable (PlaybackPolicy) -> URL)?
 
-    /// The task feeding this renderer its surface's targets (`PlaybackStore.follow`).
-    private let followTask = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
-
-    /// The file as it was when the asset was opened. A video made again under the
-    /// same name is a new file the open readers never see.
-    private var openedFile: FileIdentity?
     private var currentReader: AVAssetReader?
     private var currentOutput: AVAssetReaderTrackOutput?
     private var nextReader: AVAssetReader?
     private var nextOutput: AVAssetReaderTrackOutput?
 
-    /// A renderer `flush` (decoder reset) is the one async hop in the pipeline, and
-    /// TWO overlapping flushes corrupt the renderer (rapid-switch breakage). These two
-    /// flags — touched ONLY on `queue` — serialize it: at most one flush is ever in
-    /// flight, and a switch arriving during a flush is coalesced, so when the flush
-    /// completes we restart once to whatever the latest selected asset is.
-    private var flushInFlight = false
-    private var restartPending = false
-
-    /// Diagnostic: number of remaining feed-loop ticks to log after a restart.
-    private var feedLogBudget = 0
     private var feedEpoch: UInt64 = 0
     private var feedDelayScheduled = false
-
-    private let transitionStill = AVSampleBufferDisplayLayer()
-    private var hasTransitionFrame = false
-    private var transitionID = UUID()
-    private var transitionPixel: CVPixelBuffer?
-    private var transitionFadeRunning = false
-    private var transitionProbeScheduled = false
-
-    private func captureTransitionFrame() {
-        guard MacKitRouting.load().duration > 0, let pixel = renderer.displayedPixelBuffer() else { return }
-        var format: CMVideoFormatDescription?
-        guard
-            CMVideoFormatDescriptionCreateForImageBuffer(
-                allocator: kCFAllocatorDefault, imageBuffer: pixel, formatDescriptionOut: &format) == noErr, let format
-        else { return }
-        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: .zero, decodeTimeStamp: .invalid)
-        var sample: CMSampleBuffer?
-        guard
-            CMSampleBufferCreateReadyWithImageBuffer(
-                allocator: kCFAllocatorDefault, imageBuffer: pixel, formatDescription: format, sampleTiming: &timing,
-                sampleBufferOut: &sample) == noErr, let sample
-        else { return }
-        transitionID = UUID()
-        transitionPixel = pixel
-        transitionFadeRunning = false
-        transitionProbeScheduled = false
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        transitionStill.removeAllAnimations()
-        transitionStill.flushAndRemoveImage()
-        transitionStill.anchorPoint = .zero
-        transitionStill.position = .zero
-        transitionStill.bounds = displayLayer.bounds
-        transitionStill.contentsScale = displayLayer.contentsScale
-        transitionStill.videoGravity = .resizeAspectFill
-        Self.setDisplayImmediately(sample)
-        transitionStill.sampleBufferRenderer.enqueue(sample)
-        transitionStill.opacity = 1
-        hasTransitionFrame = true
-        CATransaction.commit()
-        CATransaction.flush()
-    }
-
-    private func finishTransition() {
-        guard hasTransitionFrame, !transitionFadeRunning, !transitionProbeScheduled else { return }
-        transitionProbeScheduled = true
-        waitForTransitionFrame(token: transitionID, attempts: 120)
-    }
-
-    private func waitForTransitionFrame(token: UUID, attempts: Int) {
-        guard isRunning, transitionID == token, hasTransitionFrame else { return }
-        if let shown = renderer.displayedPixelBuffer(), shown !== transitionPixel {
-            transitionProbeScheduled = false
-            transitionFadeRunning = true
-            let duration = max(0, MacKitRouting.load().duration)
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            transitionStill.opacity = 0
-            let fade = CABasicAnimation(keyPath: "opacity")
-            fade.fromValue = 1
-            fade.toValue = 0
-            fade.duration = duration
-            transitionStill.add(fade, forKey: "mackit-crossfade")
-            CATransaction.commit()
-            CATransaction.flush()
-            queue.asyncAfter(deadline: .now() + duration) { [weak self] in
-                guard let self, self.transitionID == token else { return }
-                self.transitionStill.flushAndRemoveImage()
-                self.transitionPixel = nil
-                self.hasTransitionFrame = false
-                self.transitionFadeRunning = false
-                self.transitionProbeScheduled = false
-                self.transitionStill.removeAllAnimations()
-            }
-        } else if attempts > 0 {
-            queue.asyncAfter(deadline: .now() + 1.0 / 60.0) { [weak self] in
-                self?.waitForTransitionFrame(token: token, attempts: attempts - 1)
-            }
-        } else {
-            transitionProbeScheduled = false
-            // Failed decode: retain the last good frame instead of fading to black.
-            extensionLog("[Transition] Awaiting a new decoded frame; retained the previous image")
-        }
-    }
 
     // Gapless looping state.
     // ptsOffset accumulates across loops so both DTS and PTS are monotonically increasing.
@@ -162,56 +338,10 @@ final class VideoRenderer: @unchecked Sendable {
     private var ptsOffset: CMTime = .zero
     private var lastEnqueuedEnd: CMTime = .zero
 
-    static func create(
-        rootLayer: CALayer,
-        videoURL: URL,
-        stillImage: CGImage? = nil,
-    ) async throws -> VideoRenderer {
-        let asset = AVURLAsset(url: videoURL)
-        let tracks = try await asset.loadTracks(withMediaType: .video)
-        guard let track = tracks.first else {
-            throw CocoaError(
-                .fileReadCorruptFile,
-                userInfo: [
-                    NSLocalizedDescriptionKey: "No video track found in \(videoURL.lastPathComponent)"
-                ])
-        }
-
-        let displayLayer = AVSampleBufferDisplayLayer()
-        displayLayer.videoGravity = .resizeAspectFill
-        displayLayer.anchorPoint = .zero
-        displayLayer.position = .zero
-        displayLayer.bounds = rootLayer.bounds
-        displayLayer.contentsScale = rootLayer.contentsScale
-        // Opaque: the per-surface context fix (each Space/lock surface owns its own
-        // CAContext) is what stops the black, not this layer's opacity. Leaving the
-        // layer non-opaque only adds a per-frame blend against what's behind it, which
-        // makes the layer visibly blink while the compositor rebuilds it during a
-        // switch. Opaque keeps the switch seamless.
-        displayLayer.isOpaque = true
-        // Match Apple's WallpaperExtensionKit: stop the AVSampleBufferDisplayLayer from
-        // painting opaque BLACK before its first frame is composited. On a cold start the
-        // Agent hosts our context the instant we reply, and without this an as-yet-empty
-        // layer flashes black (the residual "black still"). Apple sets this on every AVSBDL.
-        setDisallowsVideoLayerDisplayCompositing(displayLayer, true)
-        // Added to the tree in init() inside an action-free transaction (below).
-
-        return VideoRenderer(
-            rootLayer: rootLayer,
-            displayLayer: displayLayer,
-            asset: asset,
-            videoTrack: track,
-            stillImage: stillImage,
-        )
-    }
-
-    private init(
-        rootLayer: CALayer,
-        displayLayer: AVSampleBufferDisplayLayer,
-        asset: AVURLAsset,
-        videoTrack: AVAssetTrack,
-        stillImage: CGImage?,
-    ) {
+    init(displayLayer: AVSampleBufferDisplayLayer, asset: AVURLAsset, videoTrack: AVAssetTrack,
+         debugID: Int, stillImage: CGImage?) {
+        self.debugID = debugID
+        self.url = asset.url
         self.displayLayer = displayLayer
         self.renderer = displayLayer.sampleBufferRenderer
         self.asset = asset
@@ -232,22 +362,6 @@ final class VideoRenderer: @unchecked Sendable {
         CMTimebaseSetRate(timebase, rate: 0.0)
         displayLayer.controlTimebase = timebase
 
-        // Install the layers and seed the still in ONE action-free transaction, so
-        // Core Animation doesn't play an implicit "onOrderIn" animation (the video
-        // appearing to zoom/fade in). The still is an IOSurface-backed sample buffer
-        // at PTS 0 — unlike CALayer.contents (black when hosted cross-process) it
-        // composites into WallpaperAgent's CALayerHost, so the desktop shows the
-        // still immediately; the video's first real frame (also PTS 0) plays over it
-        // once rate=1.
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        rootLayer.addSublayer(displayLayer)
-        transitionStill.zPosition = 1
-        transitionStill.opacity = 0
-        rootLayer.addSublayer(transitionStill)
-        traceLog(
-            "  [Renderer #\(debugID)] CREATED for \(asset.url.lastPathComponent), displayLayer=\(ObjectIdentifier(displayLayer)), rootLayer sublayers=\((rootLayer.sublayers?.count ?? 0))"
-        )
         if let stillImage, let stillBuffer = makeStillSampleBuffer(from: stillImage) {
             // Tag DisplayImmediately so the still is shown the instant it's enqueued,
             // rather than waiting on the control timebase (which is frozen at rate 0 here).
@@ -259,26 +373,8 @@ final class VideoRenderer: @unchecked Sendable {
         } else {
             traceLog("  [Renderer #\(debugID)] No still to seed (stillImage present: \(stillImage != nil))")
         }
-        CATransaction.commit()
-        // flush() (not just commit()) is what pushes the layer tree to the render
-        // server for a REMOTE context — without it the still never reaches the
-        // WindowServer and the desktop stays black until a later flush.
-        CATransaction.flush()
     }
 
-    /// Start playback and return once the first frame is on screen.
-    ///
-    /// The work runs on the renderer's queue: the first-frame `copyNextSampleBuffer` is
-    /// a blocking decode, and blocking a cooperative thread would starve the
-    /// extension's executor. It returns after the first frame is enqueued and flushed
-    /// to the render server, i.e. once this renderer's context is displaying video. The
-    /// acquire path awaits it before replying on a switch, so WallpaperAgent keeps
-    /// compositing the old wallpaper until then and the host swap lands on live video,
-    /// as Apple's own extensions do. It returns on every path, including early exits,
-    /// so a gated reply can never hang.
-    ///
-    /// A target applied before `start()` (see `PlaybackStore.follow`) takes effect right
-    /// after the first frame.
     /// Re-hosting a paused Space must publish an IOSurface-backed still before
     /// the host swaps contexts; plain root-layer image contents are not enough.
     func prepareForHosting(stillImage: CGImage?) async {
@@ -302,6 +398,10 @@ final class VideoRenderer: @unchecked Sendable {
                 beginPlayback { firstFrame.resume() }
             }
         }
+    }
+
+    func startForTransition() {
+        queue.async { [self] in beginPlayback {} }
     }
 
     /// Runs on `queue`. Calls `firstFrameShown` exactly once.
@@ -352,82 +452,9 @@ final class VideoRenderer: @unchecked Sendable {
         feedFromCurrentReader()
     }
 
-    /// Re-frame the video layer to a new destination geometry (points) and backing
-    /// scale, used when a display reconnects at, or switches to, a different
-    /// resolution. The layer fills the root with `resizeAspectFill`, so re-framing it
-    /// to the full bounds is all that's needed. Synchronous, inside an action-free
-    /// flushed transaction, like the acquire path's own layer mutations.
-
-    func resize(to destSize: CGSize, scale: CGFloat) {
-        queue.async { [weak self] in
-            guard let self, self.isRunning else { return }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            for layer in [self.displayLayer, self.transitionStill] {
-                layer.anchorPoint = .zero
-                layer.position = .zero
-                layer.bounds = CGRect(origin: .zero, size: destSize)
-                layer.contentsScale = scale
-            }
-            CATransaction.commit()
-            CATransaction.flush()
-        }
-    }
-
     /// Replace the loop-boundary variant selector.
     func setVariantSelector(_ selector: @escaping @Sendable (PlaybackPolicy) -> URL) {
         queue.async { [self] in variantSelector = selector }
-    }
-
-    /// Switch to a different video in place, reusing this renderer's `displayLayer`.
-    /// The layer is already attached to the surface's context and hosted by
-    /// WallpaperAgent, so feeding it frames from a new asset updates the desktop,
-    /// whereas a fresh `AVSampleBufferDisplayLayer` added to an already-hosted context
-    /// does not composite.
-    ///
-    /// Serialized on `queue`: the track load blocks the queue thread (one we own,
-    /// which already blocks for decodes), every switch runs to completion in FIFO
-    /// order, and rapid switching is last-requested-wins. The only async hop is the
-    /// renderer's `flush`, which is serialized and coalesces rapid switches. The pause
-    /// state carries over: a paused surface shows the new video's first frame.
-    func switchVideo(to url: URL, selector: @escaping @Sendable (PlaybackPolicy) -> URL) {
-        queue.async { [self] in
-            variantSelector = selector
-            guard isRunning else { return }
-            if asset.url == url {
-                traceLog("  [switchVideo #\(debugID)] already on \(url.lastPathComponent)")
-                return
-            }
-            open(url, because: "switch")
-        }
-    }
-
-    /// Play `url` again when it is the file this renderer opened but replaced on
-    /// disk since (a video made again): the readers hold the old file. A different
-    /// URL switches as ``switchVideo(to:selector:)`` does.
-    func reload(to url: URL, selector: @escaping @Sendable (PlaybackPolicy) -> URL) {
-        queue.async { [self] in
-            variantSelector = selector
-            guard isRunning else { return }
-            if asset.url == url, openedFile == FileIdentity(of: url) {
-                return
-            }
-            open(url, because: "replaced")
-        }
-    }
-
-    /// Open `url` as the current asset and restart from its first frame. On `queue`.
-    private func open(_ url: URL, because reason: String) {
-        let newAsset = AVURLAsset(url: url)
-        guard let track = Self.loadFirstVideoTrackBlocking(newAsset) else {
-            traceLog("  [switchVideo #\(debugID)] no video track in \(url.lastPathComponent)")
-            return
-        }
-        asset = newAsset
-        videoTrack = track
-        openedFile = FileIdentity(of: url)
-        traceLog("  [switchVideo #\(debugID)] \(reason): restarting from 0 → \(url.lastPathComponent)")
-        restartWithCurrentAsset()
     }
 
     /// Tag a sample buffer so the renderer displays it immediately, replacing all
@@ -451,7 +478,7 @@ final class VideoRenderer: @unchecked Sendable {
     /// `queue` — it blocks that (real, owned) thread on a semaphore while AVFoundation
     /// loads the track on its own internal queue, so there's no cooperative-executor
     /// starvation and no out-of-order Task completion. Local files load in a few ms.
-    private static func loadFirstVideoTrackBlocking(_ asset: AVURLAsset) -> AVAssetTrack? {
+    static func loadFirstVideoTrackBlocking(_ asset: AVURLAsset) -> AVAssetTrack? {
         traceLog("  [load] blocking-load START \(asset.url.lastPathComponent) (queue will block until AVF replies)")
         let sem = DispatchSemaphore(value: 0)
         nonisolated(unsafe) var result: AVAssetTrack?
@@ -464,13 +491,7 @@ final class VideoRenderer: @unchecked Sendable {
         return result
     }
 
-    /// Stop playback for good. Synchronous with the renderer queue, so no callback is
-    /// mid-flight when the readers are cancelled. Must not be called on that queue.
-    func stop() {
-        followTask.withLock {
-            $0?.cancel()
-            $0 = nil
-        }
+    func stop(completion: @escaping @Sendable () -> Void = {}) {
         queue.sync {
             extensionLog("  [stop #\(debugID)] stopping renderer for \(asset.url.lastPathComponent)")
             isRunning = false
@@ -485,22 +506,7 @@ final class VideoRenderer: @unchecked Sendable {
             currentOutput = nil
             nextReader = nil
             nextOutput = nil
-            if !flushInFlight { renderer.flush(removingDisplayedImage: true) }
-            transitionPixel = nil
-            transitionProbeScheduled = false
-            transitionFadeRunning = false
-        }
-        transitionStill.flushAndRemoveImage()
-        hasTransitionFrame = false
-        transitionStill.removeFromSuperlayer()
-        displayLayer.removeFromSuperlayer()
-    }
-
-    /// Adopt the task that feeds this renderer its targets; `stop()` cancels it.
-    func setFollowTask(_ task: Task<Void, Never>) {
-        followTask.withLock {
-            $0?.cancel()
-            $0 = task
+            renderer.flush(removingDisplayedImage: true, completionHandler: completion)
         }
     }
 
@@ -767,121 +773,6 @@ final class VideoRenderer: @unchecked Sendable {
         feedFromCurrentReader()
     }
 
-    /// Restart playback on the already-set `asset`/`videoTrack` from time 0 — the
-    /// video changed, so there's no timeline to preserve (that's only for gapless
-    /// looping of the SAME clip). This is `start()`'s sequence applied to a live
-    /// renderer: freeze the clock (rate 0) so the fresh PTS-0 frames aren't judged
-    /// "late", async-flush the decoder (a `flush` is a decoder RESET and discards
-    /// anything enqueued before it completes — that was the "no reaction" bug), then
-    /// in the completion reset the timeline to 0, enqueue the first IDR frame, and
-    /// resume at rate 1. `removingDisplayedImage:false` holds the last frame (no
-    /// black) until that first frame lands. Must run on `queue`.
-    private func restartWithCurrentAsset() {
-        feedEpoch &+= 1
-        feedDelayScheduled = false
-        // Serialize the decoder reset: if a flush is already in flight, just mark that
-        // a restart is wanted. When that flush completes it will restart to whatever
-        // `asset` is by then (the latest pick) — so rapid switching coalesces to one
-        // reset per settle, never two overlapping flushes.
-        traceLog(
-            "  [restart #\(debugID)] ENTER flushInFlight=\(flushInFlight) restartPending=\(restartPending) asset=\(asset.url.lastPathComponent)"
-        )
-        if flushInFlight {
-            restartPending = true
-            traceLog("  [restart #\(debugID)] flush in flight → coalescing to latest (\(asset.url.lastPathComponent))")
-            return
-        }
-        flushInFlight = true
-        // Freeze the clock up front so it can't advance past PTS 0 during the async
-        // flush — otherwise the first frames arrive "late" and get dropped.
-        CMTimebaseSetRate(timebase, rate: 0.0)
-        captureTransitionFrame()
-        renderer.stopRequestingMediaData()
-        currentReader?.cancelReading()
-        nextReader?.cancelReading()
-        nextReader = nil
-        nextOutput = nil
-
-        traceLog("  [restart #\(debugID)] flushing decoder for \(asset.url.lastPathComponent)")
-        // Keep the currently displayed frame (no blank) — the first new frame below is
-        // tagged DisplayImmediately, which replaces it the instant it decodes.
-        renderer.flush(removingDisplayedImage: false) { [weak self] in
-            guard let self else {
-                extensionLog("  [restart] FLUSH-CB but self gone (flushInFlight leaks!)")
-                return
-            }
-            traceLog(
-                "  [restart #\(debugID)] FLUSH-CB fired (rendererStatus=\(renderer.status.rawValue)) → hop to queue")
-            queue.async { [weak self] in
-                guard let self else { return }
-                flushInFlight = false
-                traceLog(
-                    "  [restart #\(debugID)] FLUSH-CB on queue: flushInFlight→false, restartPending=\(restartPending), asset=\(asset.url.lastPathComponent), isRunning=\(isRunning)"
-                )
-                // Switches arrived during the flush → do exactly one more restart to
-                // the newest asset, instead of feeding this (now stale) one.
-                if restartPending {
-                    restartPending = false
-                    traceLog("  [restart #\(debugID)] coalesced → restarting to \(asset.url.lastPathComponent)")
-                    restartWithCurrentAsset()
-                    return
-                }
-                guard isRunning else {
-                    renderer.flush(removingDisplayedImage: true)
-                    return
-                }
-                guard let reader = try? AVAssetReader(asset: asset) else {
-                    extensionLog(
-                        "  [restart #\(debugID)] FAILED to create AVAssetReader for \(asset.url.lastPathComponent)")
-                    currentReader = nil
-                    currentOutput = nil
-                    return
-                }
-                let output = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: nil)
-                output.alwaysCopiesSampleData = false
-                reader.add(output)
-                reader.startReading()
-                currentReader = reader
-                currentOutput = output
-
-                // Fresh timeline from 0.
-                ptsOffset = .zero
-                lastEnqueuedEnd = .zero
-                CMTimebaseSetTime(timebase, time: .zero)
-
-                // Enqueue the first (IDR) frame while the clock is still frozen, exactly
-                // like start(), so it isn't dropped as late. Tag it DisplayImmediately so
-                // it replaces the retained old frame the moment it decodes — an instant,
-                // blank-free swap that doesn't depend on the timebase (important since a
-                // switch can land while paused, rate=0).
-                if let first = output.copyNextSampleBuffer() {
-                    Self.setDisplayImmediately(first)
-                    renderer.enqueue(first)
-                    finishTransition()
-                    let pts = CMSampleBufferGetPresentationTimeStamp(first)
-                    let dur = CMSampleBufferGetDuration(first)
-                    if pts.isValid {
-                        lastEnqueuedEnd =
-                            dur.isValid && dur > .zero
-                            ? CMTimeAdd(pts, dur)
-                            : CMTimeAdd(pts, CMTime(value: 1, timescale: 60))
-                    }
-                }
-
-                CMTimebaseSetRate(timebase, rate: 1.0)
-                if isPaused {
-                    holdAfterFirstFrame()
-                }
-                traceLog(
-                    "  [restart #\(debugID)] playing \(asset.url.lastPathComponent) rate=\(isPaused ? 0 : 1) rendererStatus=\(renderer.status.rawValue) requiresFlush=\(renderer.requiresFlushToResumeDecoding) readerStatus=\(reader.status.rawValue) err=\(renderer.error?.localizedDescription ?? "-")"
-                )
-                feedLogBudget = 4
-                prepareNextReader()
-                feedFromCurrentReader()
-            }
-        }
-    }
-
     // MARK: - Preloaded Loop Reader
 
     private func prepareNextReader() {
@@ -921,6 +812,7 @@ final class VideoRenderer: @unchecked Sendable {
     /// Swap to the preloaded next reader at a loop boundary.
     /// Uses timing offset for gapless continuation — no flush, no timebase reset.
     private func swapToNextReader() {
+        guard isRunning else { return }
         feedEpoch &+= 1
         feedDelayScheduled = false
         renderer.stopRequestingMediaData()
@@ -971,15 +863,11 @@ final class VideoRenderer: @unchecked Sendable {
     }
 
     private func feedFromCurrentReader() {
-        guard isRunning, !flushInFlight, !isPaused || CMTimebaseGetRate(timebase) > 0 else { return }
+        guard isRunning, !isPaused || CMTimebaseGetRate(timebase) > 0 else { return }
         feedEpoch &+= 1
         feedDelayScheduled = false
-        finishTransition()
         renderer.requestMediaDataWhenReady(on: queue) { [weak self] in
-            guard let self, isRunning else {
-                self?.renderer.stopRequestingMediaData()
-                return
-            }
+            guard let self, isRunning else { return }
 
             // Unrecoverable failure — full reset.
             // Dispatch async: requestMediaDataWhenReady is not reentrant.
@@ -1032,23 +920,12 @@ final class VideoRenderer: @unchecked Sendable {
                     renderer.enqueue(adjusted)
                 } else {
                     // Dispatch async: requestMediaDataWhenReady is not reentrant.
-                    if feedLogBudget > 0 {
-                        traceLog(
-                            "  [feed #\(debugID)] reader exhausted after enqueuing this tick=\(enqueuedThisTick); status=\(renderer.status.rawValue) → swapToNextReader"
-                        )
-                    }
                     renderer.stopRequestingMediaData()
                     queue.async { [weak self] in
                         self?.swapToNextReader()
                     }
                     return
                 }
-            }
-            if feedLogBudget > 0 {
-                feedLogBudget -= 1
-                traceLog(
-                    "  [feed #\(debugID)] tick enqueued=\(enqueuedThisTick) status=\(renderer.status.rawValue) requiresFlush=\(renderer.requiresFlushToResumeDecoding) ready=\(renderer.isReadyForMoreMediaData) timebase=\(CMTimebaseGetTime(timebase).seconds)"
-                )
             }
         }
     }
@@ -1084,6 +961,7 @@ final class VideoRenderer: @unchecked Sendable {
 
     /// Reset everything and restart playback from scratch after a decoder error.
     private func recoverFromError() {
+        guard isRunning else { return }
         recreatePlayback()
         CMTimebaseSetRate(timebase, rate: isPaused ? 0.0 : 1.0)
     }
