@@ -104,8 +104,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard !model.cleaning.active else { return }
             model.bongoClicker.startUsingSavedInterval()
             if !model.bongoClicker.isActive {
-                model.page = .bongoClicker
-                showWindow()
+                if model.isPageVisible(.bongoClicker) {
+                    model.page = .bongoClicker
+                    showWindow()
+                } else if let message = model.bongoClicker.message {
+                    showWindow()
+                    let alert = NSAlert()
+                    alert.messageText = "无法启动 Bongo Cat 连点器"
+                    alert.informativeText = message
+                    if let window { alert.beginSheetModal(for: window) }
+                }
             }
         }
     }
@@ -152,9 +160,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        model.settingsWindowIsKey = true
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        model.settingsWindowIsKey = false
+    }
+
     func windowWillClose(_ notification: Notification) {
         guard let closedWindow = notification.object as? NSWindow, closedWindow === window else { return }
         model.bongoClicker.stop()
+        model.settingsWindowIsKey = false
         settingsWindowOpen = false
         updateDockVisibility()
     }
@@ -213,7 +230,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             item.button?.image = AppBrand.menuBarIcon
             let menu = NSMenu()
             let pages: [AppPage] = [
-                AppPage.cleaning, .finder, .windowSwitcher, .wallpaper, .bongoClicker, .atoll, .lockScreen, .settings,
+                AppPage.cleaning, .finder, .windowSwitcher, .wallpaper, .atoll, .lockScreen, .bongoClicker, .settings,
                 .permissions, .about,
             ]
             for page in pages {
@@ -233,9 +250,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSStatusBar.system.removeStatusItem(item)
             statusItem = nil
         }
+        for entry in statusItem?.menu?.items ?? [] {
+            if let name = entry.representedObject as? String, let page = AppPage(rawValue: name) {
+                entry.isHidden = !model.isPageVisible(page)
+            }
+        }
     }
     @objc private func openPageFromMenu(_ sender: NSMenuItem) {
         guard let rawValue = sender.representedObject as? String, let page = AppPage(rawValue: rawValue) else { return }
+        guard model.isPageVisible(page) else { return }
         model.page = page
         showWindow()
     }

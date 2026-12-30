@@ -10,7 +10,7 @@ final class BongoClickerService {
     }
 
     static let intervalDefaultsKey = "bongoClicker.intervalSeconds"
-    static let defaultInterval = 0.16
+    static let defaultInterval = 0.06
     private static let intervalRange = 0.01...Double(Int32.max)
     private static let gameBundleID = "com.Irox-Games.BongoCat"
 
@@ -44,6 +44,7 @@ final class BongoClickerService {
     }
 
     static func interval(from text: String, decimalSeparator: String?) -> Double? {
+        if text.isEmpty { return defaultInterval }
         guard let input = numericIntervalText(text, decimalSeparator: decimalSeparator),
             let seconds = Double(input),
             intervalRange.contains(seconds)

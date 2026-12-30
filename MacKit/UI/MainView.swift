@@ -3,7 +3,8 @@ import SwiftUI
 struct MainView: View {
     @Bindable var model: AppModel
     @State private var visitedPages: [AppPage] = [.about]
-    private let tools: [AppPage] = [.cleaning, .finder, .windowSwitcher, .wallpaper, .bongoClicker]
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private let tools: [AppPage] = [.cleaning, .finder, .windowSwitcher, .wallpaper, .atoll, .lockScreen]
     private let applicationPages: [AppPage] = [.settings, .permissions]
 
     var body: some View {
@@ -102,11 +103,15 @@ struct MainView: View {
                         }.buttonStyle(.plain)
                     }
                     ForEach(tools) { navigationRow($0) }
-                    navigationRow(.atoll)
-                    navigationRow(.lockScreen)
+                    if model.isPageVisible(.bongoClicker) {
+                        navigationRow(.bongoClicker)
+                            .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: -10)))
+                    }
                     Color.clear.frame(height: 18)
                     ForEach(applicationPages) { navigationRow($0) }
-                }.padding(.horizontal, 10)
+                }
+                .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: model.isPageVisible(.bongoClicker))
+                .padding(.horizontal, 10)
             }
         }.padding(.top, 40)
             .modifier(SidebarGlassSurface())

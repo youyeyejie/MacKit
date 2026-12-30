@@ -5,6 +5,10 @@ struct NavigationHistory<Page: Equatable> {
     var canGoBack: Bool { !previous.isEmpty }
     var canGoForward: Bool { !upcoming.isEmpty }
     init(current: Page) { self.current = current }
+    mutating func removeFromHistory(_ page: Page) {
+        previous.removeAll { $0 == page }
+        upcoming.removeAll { $0 == page }
+    }
     mutating func visit(_ page: Page) {
         guard page != current else { return }
         previous.append(current)

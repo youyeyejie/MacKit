@@ -6,6 +6,8 @@ struct BongoClickerView: View {
     @AppStorage(BongoClickerService.intervalDefaultsKey) private var savedInterval = String(
         BongoClickerService.defaultInterval)
     @State private var editedInterval: String?
+    @FocusState private var intervalFocused: Bool
+    @State private var intervalFrame: CGRect = .zero
     private var service: BongoClickerService { model.bongoClicker }
     private var interval: Double? {
         BongoClickerService.interval(from: editedInterval ?? savedInterval, decimalSeparator: locale.decimalSeparator)
@@ -42,6 +44,13 @@ struct BongoClickerView: View {
                         .monospacedDigit()
                         .multilineTextAlignment(.trailing)
                         .frame(width: 76)
+                        .focused($intervalFocused)
+                        .onSubmit { intervalFocused = false }
+                        .onGeometryChange(for: CGRect.self) { proxy in
+                            proxy.frame(in: .named("bongoSettings"))
+                        } action: { frame in
+                            intervalFrame = frame
+                        }
                         Text("秒").foregroundStyle(.secondary)
                     }
                     .disabled(service.isActive)
@@ -76,6 +85,19 @@ struct BongoClickerView: View {
                     Text(service.sentClicks.formatted()).monospacedDigit()
                 }
             }
+        }
+        .coordinateSpace(name: "bongoSettings")
+        .contentShape(Rectangle())
+        .simultaneousGesture(
+            SpatialTapGesture(coordinateSpace: .named("bongoSettings")).onEnded { tap in
+                if !intervalFrame.contains(tap.location) { intervalFocused = false }
+            }
+        )
+        .onChange(of: model.page) { _, page in
+            if page != .bongoClicker { intervalFocused = false }
+        }
+        .onChange(of: intervalFocused) { _, focused in
+            if !focused, editedInterval == "" { editedInterval = nil }
         }
     }
 }

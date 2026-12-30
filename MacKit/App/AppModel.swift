@@ -7,8 +7,44 @@ final class AppModel {
     let permissions = PermissionService()
     let shortcuts = ShortcutSettings()
     var page: AppPage? = .about {
-        didSet { if let page { history.visit(page) } }
+        didSet {
+            if let page { history.visit(page) }
+            if oldValue == .bongoClicker || page == .bongoClicker { updateBongoExpiry() }
+        }
     }
+    private var bongoUnlocked = false
+    @ObservationIgnored private var bongoExpiry: Task<Void, Never>?
+    var settingsWindowIsKey = false {
+        didSet {
+            if page == .bongoClicker { updateBongoExpiry() }
+        }
+    }
+
+    func isPageVisible(_ page: AppPage) -> Bool {
+        page != .bongoClicker || bongoUnlocked
+    }
+
+    func unlockBongoPage() {
+        guard page == .about else { return }
+        bongoUnlocked = true
+        updateBongoExpiry()
+        appearanceChanged?()
+    }
+
+    private func updateBongoExpiry() {
+        bongoExpiry?.cancel()
+        bongoExpiry = nil
+        guard bongoUnlocked, page != .bongoClicker || !settingsWindowIsKey else { return }
+        bongoExpiry = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(300))
+            guard !Task.isCancelled, let self else { return }
+            self.bongoUnlocked = false
+            if self.page == .bongoClicker { self.page = self.history.back() ?? .about }
+            self.history.removeFromHistory(.bongoClicker)
+            self.appearanceChanged?()
+        }
+    }
+
     private var history = NavigationHistory<AppPage>(current: .about)
     var canGoBack: Bool { history.canGoBack }
     var canGoForward: Bool { history.canGoForward }

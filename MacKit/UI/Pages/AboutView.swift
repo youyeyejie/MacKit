@@ -6,6 +6,8 @@ struct AboutView: View {
         PageLayout {
             VStack(spacing: 10) {
                 Image(nsImage: AppBrand.icon).resizable().frame(width: 80, height: 80)
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 5) { model.unlockBongoPage() }
                 Text("MacKit").font(.system(size: 22, weight: .bold))
                 Text("轻一点，顺手一点。").font(AppStyle.body).foregroundStyle(.secondary)
             }.frame(maxWidth: .infinity).padding(.vertical, 24)
