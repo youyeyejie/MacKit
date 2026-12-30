@@ -57,6 +57,7 @@ struct PreviewHeader: View {
     let quit: () -> Void
     let close: () -> Void
     let minimize: () -> Void
+    var appIcon: NSImage? = nil
     var showsControls: Bool = true
     var canQuit: Bool = true
     var body: some View {
@@ -71,6 +72,12 @@ struct PreviewHeader: View {
                 Text(title).font(.system(size: 11, weight: .medium))
                 Text(description).font(.system(size: 9)).foregroundStyle(.secondary)
             }.lineLimit(1).multilineTextAlignment(.trailing).frame(maxWidth: .infinity, alignment: .trailing)
+            if let appIcon {
+                Image(nsImage: appIcon)
+                    .resizable().scaledToFit()
+                    .frame(width: 28, height: 28)
+                    .accessibilityHidden(true)
+            }
         }.frame(height: 30, alignment: .top)
     }
 }

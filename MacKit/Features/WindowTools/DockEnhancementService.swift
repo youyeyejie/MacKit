@@ -130,6 +130,7 @@ final class DockEnhancementService: FeatureModule {
         CGEvent.tapEnable(tap: tap, enable: true)
         running = true
         status = "已启用"
+        if previewEnabled { WindowRecency.shared.start(.dock) }
         observeWorkspace()
         let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
         pressure.setEventHandler { [weak self] in
@@ -140,6 +141,7 @@ final class DockEnhancementService: FeatureModule {
     }
 
     func stop() {
+        WindowRecency.shared.stop(.dock)
         running = false
         preview.close(clearCache: true)
         click.reset()

@@ -5,6 +5,7 @@
 // See THIRD_PARTY_NOTICES.md and LICENSES/Vorssaint-GPL-3.0.txt.
 import AppKit
 import CoreGraphics
+import QuartzCore
 import Observation
 import SwiftUI
 
@@ -18,6 +19,8 @@ final class WindowSwitcherService: FeatureModule {
         (UserDefaults.standard.object(forKey: "windowSwitcher.applicationWindowsEnabled") as? Bool)
         ?? UserDefaults.standard.bool(forKey: "windowSwitcher.enabled")
     var hasEnabledShortcut: Bool { enabled || applicationWindowsEnabled }
+    private(set) var showWindowlessApps =
+        (UserDefaults.standard.object(forKey: "windowSwitcher.showWindowlessApps") as? Bool) ?? true
     private(set) var buttonsEnabled =
         (UserDefaults.standard.object(forKey: "windowSwitcher.buttonsEnabled") as? Bool) ?? true
     private var quitConfirmation: NSAlert?
@@ -36,8 +39,11 @@ final class WindowSwitcherService: FeatureModule {
     private var sessionTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
     private let thumbnails = DockThumbnailStore()
+    private var releaseTask: Task<Void, Never>?
     private var pendingCommit = false
     private var suppressCommit = false
+    private var actedOn = Set<String>()
+    private var pendingAction: Task<Void, Never>?
     private var steps = 0
     private(set) var columns = 4
     private var sessionID = UUID()
@@ -64,6 +70,11 @@ final class WindowSwitcherService: FeatureModule {
         UserDefaults.standard.set(value, forKey: "windowSwitcher.applicationWindowsEnabled")
         if !value, running, mode == .applicationWindows { closeSession() }
         sync()
+    }
+
+    func setShowWindowlessApps(_ value: Bool) {
+        showWindowlessApps = value
+        UserDefaults.standard.set(value, forKey: "windowSwitcher.showWindowlessApps")
     }
 
     func setButtonsEnabled(_ value: Bool) {
@@ -125,6 +136,7 @@ final class WindowSwitcherService: FeatureModule {
             message = "无法建立窗口切换输入监听。"
             return
         }
+        WindowRecency.shared.start(.switcher)
         self.tap = tap
         let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
         self.source = source
@@ -138,6 +150,7 @@ final class WindowSwitcherService: FeatureModule {
     }
 
     func stop() {
+        WindowRecency.shared.stop(.switcher)
         closeSession()
         if quitConfirmation != nil { NSApp.abortModal() }
         quitConfirmation?.window.close()
@@ -171,6 +184,7 @@ final class WindowSwitcherService: FeatureModule {
             }
             if running, command, [12, 13, 46].contains(keyCode) {
                 guard buttonsEnabled else { return nil }
+                guard event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { return nil }
                 if keyCode == 12, event.flags.contains(.maskShift) {
                     if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
                         suppressCommit = true
@@ -266,7 +280,7 @@ final class WindowSwitcherService: FeatureModule {
                 item.window = window
                 result.append(item)
             }
-            if windows.isEmpty, mode == .applications, app.processIdentifier != getpid() {
+            if showWindowlessApps, windows.isEmpty, mode == .applications, app.processIdentifier != getpid() {
                 result.append(
                     WindowItem(
                         id: 0, ownerPID: app.processIdentifier, ownerName: name,
@@ -274,18 +288,11 @@ final class WindowSwitcherService: FeatureModule {
                         isMinimized: app.isHidden, isFullscreen: false, appIcon: app.icon))
             }
         }
-        return result.enumerated().sorted { lhs, rhs in
-            let left = WindowPresence.orderGroup(
-                windowless: lhs.element.isWindowless, minimized: lhs.element.isMinimized)
-            let right = WindowPresence.orderGroup(
-                windowless: rhs.element.isWindowless, minimized: rhs.element.isMinimized)
-            if left != right { return left < right }
-            if (lhs.element.ownerPID == pid) != (rhs.element.ownerPID == pid) { return lhs.element.ownerPID == pid }
-            return lhs.offset < rhs.offset
-        }.map(\.element)
+        return WindowRecency.shared.sorted(result) { $0.isWindowless ? nil : $0.stableID }
     }
 
     private func begin(_ requestedMode: Mode, backwards: Bool) {
+        WindowRecency.shared.recordFocus()
         selectedPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         mode = requestedMode
         running = true
@@ -294,6 +301,17 @@ final class WindowSwitcherService: FeatureModule {
         steps = backwards ? -1 : 1
         sessionID = UUID()
         let token = sessionID
+        // A Space switch can interrupt delivery of the Command flagsChanged event.
+        releaseTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+                guard let self, self.sessionID == token, self.running else { return }
+                if !CGEventSource.flagsState(.combinedSessionState).contains(.maskCommand) {
+                    self.commitSelection()
+                    return
+                }
+            }
+        }
         sessionTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let started = ProcessInfo.processInfo.systemUptime
@@ -325,10 +343,14 @@ final class WindowSwitcherService: FeatureModule {
             return
         }
         let pid = items[selectedIndex].ownerPID
-        items = items.filter { $0.ownerPID == pid && !$0.isWindowless }
+        let filtered = items.filter { $0.ownerPID == pid && !$0.isWindowless }
+        guard !filtered.isEmpty else { return }
+        items = filtered
         selectedPID = pid
         mode = .applicationWindows
         selectedIndex = 0
+        resizePanelForCurrentItems()
+        monitorSession()
         schedulePreviews()
     }
 
@@ -370,14 +392,17 @@ final class WindowSwitcherService: FeatureModule {
         }
     }
 
-    private func monitorSession() {
+    private func monitorSession(refreshImmediately: Bool = false) {
         refreshTask?.cancel()
         refreshTask = Task { @MainActor [weak self] in
+            var delay = refreshImmediately ? 100 : 900
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(900))
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                delay = 900
                 guard !Task.isCancelled, let self, self.running else { return }
                 let current = await self.snapshot(mode: self.mode, pid: self.selectedPID)
                 guard !Task.isCancelled, self.running else { return }
+                let previousCount = self.items.count
                 let live = Set(current.map(\.stableID))
                 let selected =
                     self.items.indices.contains(self.selectedIndex) ? self.items[self.selectedIndex].stableID : ""
@@ -400,6 +425,9 @@ final class WindowSwitcherService: FeatureModule {
                 }
                 self.selectedIndex =
                     self.items.firstIndex { $0.stableID == selected } ?? min(self.selectedIndex, self.items.count - 1)
+                if self.items.count != previousCount {
+                    self.resizePanelForCurrentItems()
+                }
                 let ids = Set(self.items.map(\.id))
                 self.previews = self.previews.filter { ids.contains($0.key) }
             }
@@ -411,22 +439,50 @@ final class WindowSwitcherService: FeatureModule {
         close(items[selectedIndex])
     }
 
+    private func selectAfterAction(on item: WindowItem, entireApp: Bool = false) {
+        guard items.indices.contains(selectedIndex) else { return }
+        if entireApp {
+            actedOn.formUnion(items.filter { $0.ownerPID == item.ownerPID }.map(\.stableID))
+        } else {
+            actedOn.insert(item.stableID)
+        }
+        guard actedOn.contains(items[selectedIndex].stableID) else { return }
+        for offset in 1..<items.count {
+            let index = (selectedIndex + offset) % items.count
+            let candidate = items[index]
+            if !candidate.isWindowless && !actedOn.contains(candidate.stableID) {
+                select(index: index)
+                return
+            }
+        }
+        suppressCommit = true
+    }
+
     func quit(_ item: WindowItem) {
         guard buttonsEnabled, canQuit(item) else { return }
-        suppressCommit = true
+        selectAfterAction(on: item, entireApp: true)
         NSRunningApplication(processIdentifier: item.ownerPID)?.terminate()
     }
 
     func close(_ item: WindowItem) {
         guard buttonsEnabled, let window = item.window else { return }
-        suppressCommit = true
-        Task { await DockWindowAccess.close(window) }
+        selectAfterAction(on: item)
+        let token = sessionID
+        let previous = pendingAction
+        pendingAction = Task { @MainActor [weak self] in
+            await previous?.value
+            await DockWindowAccess.close(window)
+            guard let self, self.running, self.sessionID == token else { return }
+            self.monitorSession(refreshImmediately: true)
+        }
     }
 
     func minimize(_ item: WindowItem) {
         guard buttonsEnabled, let window = item.window, !window.fullscreen else { return }
-        suppressCommit = true
-        Task { @MainActor in
+        selectAfterAction(on: item)
+        let previous = pendingAction
+        pendingAction = Task { @MainActor in
+            await previous?.value
             await DockWindowAccess.setMinimized(true, windows: [window])
             item.isMinimized = true
         }
@@ -480,23 +536,33 @@ final class WindowSwitcherService: FeatureModule {
             return
         }
         let selected = items[selectedIndex]
+        let action = pendingAction
         closeSession()
+        let token = sessionID
         Task { @MainActor in
+            await action?.value
+            guard token == self.sessionID else { return }
             guard let app = NSRunningApplication(processIdentifier: selected.ownerPID) else { return }
             if app.isHidden { app.unhide() }
-            if let window = selected.window { await DockWindowAccess.raise(window) }
-            app.activate(options: [])
-            if selected.isWindowless, let url = app.bundleURL {
-                let configuration = NSWorkspace.OpenConfiguration()
-                configuration.activates = true
-                NSWorkspace.shared.openApplication(
-                    at: url, configuration: configuration, completionHandler: { _, _ in })
-            }
-            if let window = selected.window {
-                try? await Task.sleep(for: .milliseconds(120))
-                if NSWorkspace.shared.frontmostApplication?.processIdentifier == selected.ownerPID {
-                    await DockWindowAccess.raise(window)
+            let originalPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            app.activate(options: [.activateIgnoringOtherApps])
+            guard let window = selected.window else {
+                if let url = app.bundleURL {
+                    let configuration = NSWorkspace.OpenConfiguration()
+                    configuration.activates = true
+                    NSWorkspace.shared.openApplication(at: url, configuration: configuration, completionHandler: { _, _ in })
                 }
+                return
+            }
+            // Retry across the Space animation, but yield to a new selection or another app.
+            for delay in [0, 120, 220, 350] {
+                if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
+                guard self.sessionID == token, !app.isTerminated else { return }
+                let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                guard frontPID == nil || frontPID == originalPID || frontPID == window.pid else { return }
+                if !app.isActive { app.activate(options: [.activateIgnoringOtherApps]) }
+                let focused = await DockWindowAccess.focusForSwitch(window)
+                if focused && delay > 0 { return }
             }
         }
     }
@@ -529,18 +595,42 @@ final class WindowSwitcherService: FeatureModule {
         columns = SwitcherLayout.columns(
             count: items.count, available: screen.size,
             targetAspect: reference.width / max(1, reference.height))
+        layoutPanel(in: screen)
+        panel?.orderFrontRegardless()
+    }
+
+    private func resizePanelForCurrentItems() {
+        guard let screen = panel?.screen?.visibleFrame, !items.isEmpty else { return }
+        // Preserve the current grid while removing empty rows and unused columns.
+        columns = min(columns, items.count)
+        lastHoverPoint = NSEvent.mouseLocation
+        layoutPanel(in: screen, animated: true)
+    }
+
+    private func layoutPanel(in screen: NSRect, animated: Bool = false) {
+        guard let panel else { return }
         let rows = (items.count + columns - 1) / columns
         let size = NSSize(width: CGFloat(columns) * 224 + 32, height: min(screen.height - 80, CGFloat(rows) * 184 + 64))
-        panel?.setFrame(
-            NSRect(
-                x: screen.midX - size.width / 2,
-                y: screen.midY - size.height / 2,
-                width: size.width, height: size.height), display: true)
-        panel?.orderFrontRegardless()
+        let frame = NSRect(x: screen.midX - size.width / 2, y: screen.midY - size.height / 2,
+                           width: size.width, height: size.height)
+        guard panel.frame != frame else { return }
+        guard animated, panel.isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            panel.setFrame(frame, display: true)
+            return
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.22
+            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            panel.animator().setFrame(frame, display: true)
+        }
     }
 
     private func closeSession() {
         sessionID = UUID()
+        actedOn.removeAll()
+        pendingAction = nil
+        releaseTask?.cancel()
+        releaseTask = nil
         sessionTask?.cancel()
         sessionTask = nil
         refreshTask?.cancel()
@@ -618,7 +708,7 @@ private struct WindowSwitcherCard: View {
                 title: item.title, description: item.ownerName, hasWindow: !item.isWindowless,
                 canMinimize: !item.isWindowless && !item.isFullscreen && !item.isMinimized,
                 quit: quit, close: close, minimize: minimize,
-                showsControls: buttonsEnabled, canQuit: canQuit)
+                appIcon: item.appIcon, showsControls: buttonsEnabled, canQuit: canQuit)
             ZStack {
                 RoundedRectangle(cornerRadius: 8).fill(Color.black.opacity(0.12))
                 if let image {

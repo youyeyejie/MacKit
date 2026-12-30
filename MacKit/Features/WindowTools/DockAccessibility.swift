@@ -183,6 +183,33 @@ enum DockWindowAccess {
         }
     }
 
+    /// Full-screen Space transitions can replace the cached AX window.
+    /// Resolve by window ID on each attempt and verify the resulting focus.
+    static func focusForSwitch(_ window: DockWindow) async -> Bool {
+        if window.pid == getpid() {
+            await raise(window)
+            return await MainActor.run { NSApp.keyWindow?.windowNumber == Int(window.id) }
+        }
+        return await onAXQueue {
+            let app = AXUIElementCreateApplication(window.pid)
+            AXUIElementSetMessagingTimeout(app, 0.2)
+            guard let target = resolveAXWindow(pid: window.pid, id: window.id)
+                ?? window.element.flatMap({ match(window.id, in: [$0]) }) else { return false }
+            AXUIElementSetMessagingTimeout(target, 0.2)
+            if DockAX.bool(target, kAXMinimizedAttribute) {
+                AXUIElementSetAttributeValue(target, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            }
+            AXUIElementSetAttributeValue(target, kAXMainAttribute as CFString, kCFBooleanTrue)
+            AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            AXUIElementPerformAction(target, kAXRaiseAction as CFString)
+            guard DockAX.bool(app, kAXFrontmostAttribute),
+                let focused = DockAX.element(app, kAXFocusedWindowAttribute),
+                match(window.id, in: [focused]) != nil else { return false }
+            let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, window.id) as? [[String: Any]]
+            return info?.first?[kCGWindowIsOnscreen as String] as? Bool == true
+        }
+    }
+
     static func close(_ window: DockWindow) async {
         if window.pid == getpid() {
             await MainActor.run { NSApp.windows.first(where: { $0.windowNumber == Int(window.id) })?.performClose(nil) }
@@ -196,6 +223,44 @@ enum DockWindowAccess {
                 continuation.resume()
             }
         }
+    }
+
+    private static func onAXQueue<T: Sendable>(_ operation: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume(returning: operation()) }
+        }
+    }
+
+    static func resolveAXWindow(pid: pid_t, id: CGWindowID) -> AXUIElement? {
+        if pid == getpid() { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.3)
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value)
+        if let windows = value as? [AXUIElement], let match = match(id, in: windows) { return match }
+        // A thin but successful AXWindows reply is common in custom UI apps.
+        // A failed IPC reply is retried once rather than silently treated as empty.
+        if status == .cannotComplete {
+            AXUIElementSetMessagingTimeout(app, 0.5)
+            if let windows = DockAX.value(app, kAXWindowsAttribute) as? [AXUIElement],
+                let match = match(id, in: windows)
+            {
+                return match
+            }
+        }
+        let children = DockAX.children(app).filter { DockAX.string($0, kAXRoleAttribute) == kAXWindowRole }
+        if let match = match(id, in: children) { return match }
+        let focused = [kAXMainWindowAttribute, kAXFocusedWindowAttribute].compactMap { DockAX.element(app, $0) }
+        return match(id, in: focused)
+    }
+
+    private static func match(_ id: CGWindowID, in elements: [AXUIElement]) -> AXUIElement? {
+        for element in elements.prefix(128) {
+            AXUIElementSetMessagingTimeout(element, 0.15)
+            var number: CGWindowID = 0
+            if dockWindowNumber(element, &number) == .success, number == id { return element }
+        }
+        return nil
     }
 
     static func minimizeAllMenu(pid: pid_t) async -> Bool {
@@ -231,5 +296,103 @@ enum DockWindowAccess {
                 continuation.resume(returning: false)
             }
         }
+    }
+}
+
+/// Only the foreground app needs a focus observer. History contains IDs, never thumbnails.
+@MainActor
+final class WindowRecency {
+    static let shared = WindowRecency()
+    enum Client { case switcher, dock }
+    private var clients = Set<Client>()
+    private var history: [String] = []
+    private var tokens: [NSObjectProtocol] = []
+    private var observer: AXObserver?
+    private var generation = UUID()
+
+    func start(_ client: Client) {
+        guard clients.insert(client).inserted, clients.count == 1 else { return }
+        let info = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], 0) as? [[String: Any]] ?? []
+        history = info.compactMap { row in
+            guard row[kCGWindowLayer as String] as? Int == 0,
+                let pid = row[kCGWindowOwnerPID as String] as? NSNumber,
+                let id = row[kCGWindowNumber as String] as? NSNumber else { return nil }
+            return "\(pid):\(id)"
+        }.prefix(512).map { $0 }
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification] {
+            tokens.append(center.addObserver(forName: name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { WindowRecency.shared.observeFrontmost() }
+            })
+        }
+        observeFrontmost()
+    }
+
+    func stop(_ client: Client) {
+        guard clients.remove(client) != nil, clients.isEmpty else { return }
+        tokens.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        tokens.removeAll()
+        disconnect()
+        history.removeAll()
+    }
+
+    private func disconnect() {
+        generation = UUID()
+        if let observer {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+        }
+        observer = nil
+    }
+
+    private func observeFrontmost() {
+        disconnect()
+        guard !clients.isEmpty, let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
+        let token = generation
+        let app = AXUIElementCreateApplication(pid)
+        var result: AXObserver?
+        if AXObserverCreate(pid, { _, _, _, _ in
+            MainActor.assumeIsolated { WindowRecency.shared.recordFocus() }
+        }, &result) == .success, let result {
+            observer = result
+            CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(result), .commonModes)
+            DockWindowAccess.queue.async {
+                AXUIElementSetMessagingTimeout(app, 0.15)
+                AXObserverAddNotification(result, app, kAXFocusedWindowChangedNotification as CFString, nil)
+                DispatchQueue.main.async {
+                    guard self.generation == token else { return }
+                    self.recordFocus()
+                }
+            }
+        }
+        recordFocus()
+    }
+
+    func recordFocus() {
+        guard !clients.isEmpty, let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
+        let token = generation
+        DockWindowAccess.queue.async {
+            let app = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(app, 0.15)
+            var number: CGWindowID = 0
+            guard let focused = DockAX.element(app, kAXFocusedWindowAttribute),
+                dockWindowNumber(focused, &number) == .success, number != 0 else { return }
+            let key = "\(pid):\(number)"
+            DispatchQueue.main.async {
+                guard self.generation == token, self.history.first != key else { return }
+                self.history.removeAll { $0 == key }
+                self.history.insert(key, at: 0)
+                if self.history.count > 512 { self.history.removeLast() }
+            }
+        }
+    }
+
+    func sorted<T>(_ windows: [T], key: (T) -> String?) -> [T] {
+        let ranks = Dictionary(history.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: min)
+        // Swift's stable sort preserves system stacking order for unobserved windows.
+        func rank(_ item: T) -> Int {
+            guard let id = key(item) else { return Int.max }
+            return ranks[id] ?? history.count
+        }
+        return windows.sorted { rank($0) < rank($1) }
     }
 }

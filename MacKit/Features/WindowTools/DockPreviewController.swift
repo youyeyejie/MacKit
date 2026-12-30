@@ -139,7 +139,7 @@ final class DockPreviewController {
         session = hit
         enteredPanel = false
         appName = hit.app.localizedName ?? "应用"
-        self.windows = windows
+        self.windows = WindowRecency.shared.sorted(windows) { "\($0.pid):\($0.id)" }
         images = Dictionary(
             uniqueKeysWithValues: windows.compactMap { window in thumbnails.cached(window).map { (window.id, $0) } })
         showPanel(hit: hit)
@@ -178,7 +178,7 @@ final class DockPreviewController {
             return
         }
         let countChanged = windows.count != live.count
-        windows = live
+        windows = WindowRecency.shared.sorted(live) { "\($0.pid):\($0.id)" }
         let ids = Set(live.map(\.id))
         images = images.filter { ids.contains($0.key) }
         if countChanged, let panel {

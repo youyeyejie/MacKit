@@ -23,6 +23,12 @@ struct WindowSwitcherView: View {
                         .labelsHidden().toggleStyle(.switch).controlSize(.small)
                 }
                 Divider()
+                SettingsRow(title: "显示无窗口的应用", subtitle: "窗口预览时显示无活动窗口应用") {
+                    Toggle("显示无窗口的应用", isOn: Binding(
+                        get: { service.showWindowlessApps }, set: service.setShowWindowlessApps))
+                        .labelsHidden().toggleStyle(.switch).controlSize(.small).disabled(!service.enabled)
+                }
+                Divider()
                 SettingsRow(title: "启用按钮", subtitle: "⌘ Q 退出应用，⌘ W 关闭窗口，⌘ M 最小化窗口，⌘ ⇧ Q 退出所有应用。") {
                     Toggle("启用按钮", isOn: Binding(get: { service.buttonsEnabled }, set: service.setButtonsEnabled))
                         .labelsHidden().toggleStyle(.switch).controlSize(.small).disabled(!service.hasEnabledShortcut)

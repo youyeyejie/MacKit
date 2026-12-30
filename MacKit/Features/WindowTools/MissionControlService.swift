@@ -210,7 +210,7 @@ private enum MissionControlTarget {
                 bounds.contains(point)
             else { continue }
             let title = entry[kCGWindowName as String] as? String ?? ""
-            let window = resolveAXWindow(pid: pid, id: id)
+            let window = DockWindowAccess.resolveAXWindow(pid: pid, id: id)
             // Quit only requires the exact CG owner. Close uses the exact matched
             // AX element (own windows use AppKit) and never guesses a different one.
             return Hit(
@@ -228,7 +228,7 @@ private enum MissionControlTarget {
                 // Resolve again at action time; a thumbnail's saved AX reference
                 // can be retired while Mission Control re-tiles its windows.
                 guard isPresented(),
-                    let target = resolveAXWindow(pid: window.pid, id: window.id),
+                    let target = DockWindowAccess.resolveAXWindow(pid: window.pid, id: window.id),
                     let button = DockAX.element(target, kAXCloseButtonAttribute)
                 else { return }
                 AXUIElementSetMessagingTimeout(button, 0.5)
@@ -236,39 +236,4 @@ private enum MissionControlTarget {
             }
         }
     }
-
-    private static func resolveAXWindow(pid: pid_t, id: CGWindowID) -> AXUIElement? {
-        if pid == getpid() { return nil }
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.3)
-        var value: CFTypeRef?
-        let status = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value)
-        if let windows = value as? [AXUIElement], let match = match(id, in: windows) { return match }
-        // A thin but successful AXWindows reply is common in custom UI apps.
-        // A failed IPC reply is retried once rather than silently treated as empty.
-        if status == .cannotComplete {
-            AXUIElementSetMessagingTimeout(app, 0.5)
-            if let windows = DockAX.value(app, kAXWindowsAttribute) as? [AXUIElement],
-                let match = match(id, in: windows)
-            {
-                return match
-            }
-        }
-        let children = DockAX.children(app).filter { DockAX.string($0, kAXRoleAttribute) == kAXWindowRole }
-        if let match = match(id, in: children) { return match }
-        let focused = [kAXMainWindowAttribute, kAXFocusedWindowAttribute].compactMap { DockAX.element(app, $0) }
-        return match(id, in: focused)
-    }
-
-    private static func match(_ id: CGWindowID, in elements: [AXUIElement]) -> AXUIElement? {
-        for element in elements.prefix(128) {
-            AXUIElementSetMessagingTimeout(element, 0.15)
-            var number: CGWindowID = 0
-            if missionControlWindowNumber(element, &number) == .success, number == id { return element }
-        }
-        return nil
-    }
 }
-
-@_silgen_name("_AXUIElementGetWindow")
-private func missionControlWindowNumber(_ element: AXUIElement, _ id: UnsafeMutablePointer<CGWindowID>) -> AXError
