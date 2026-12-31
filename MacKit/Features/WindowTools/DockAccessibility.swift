@@ -127,10 +127,52 @@ enum DockWindowAccess {
             windows[id] = DockWindow(
                 id: id, pid: pid, title: title, bounds: frame, minimized: false, fullscreen: false, element: nil)
         }
+        if windows.count > 1, NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.finder" {
+            removeInactiveFinderTabs(from: &windows, surfaces: surfaces)
+        }
         return windows.values.sorted {
             let l = order.firstIndex(of: $0.id) ?? Int.max
             let r = order.firstIndex(of: $1.id) ?? Int.max
             return l == r ? $0.id < $1.id : l < r
+        }
+    }
+
+    // Finder exposes inactive tabs as separate AX windows. Only the displayed
+    // tab owns the tab group, even when the whole window is minimized.
+    private static func removeInactiveFinderTabs(
+        from windows: inout [CGWindowID: DockWindow], surfaces: [[String: Any]]
+    ) {
+        var tabOwners = Set<CGWindowID>()
+        var inactiveTabs: [(owner: DockWindow, title: String)] = []
+        for window in windows.values {
+            guard let element = window.element,
+                let group = DockAX.children(element).first(where: {
+                    DockAX.string($0, kAXRoleAttribute) == kAXTabGroupRole
+                }) else { continue }
+            tabOwners.insert(window.id)
+            guard let tabs = DockAX.value(group, kAXTabsAttribute) as? [AXUIElement],
+                tabs.count > 1, tabs.contains(where: { DockAX.bool($0, kAXValueAttribute) }) else { continue }
+            for tab in tabs {
+                guard (DockAX.value(tab, kAXValueAttribute) as? NSNumber)?.boolValue == false,
+                    let title = DockAX.string(tab, kAXTitleAttribute), !title.isEmpty else { continue }
+                inactiveTabs.append((window, title))
+            }
+        }
+        guard !inactiveTabs.isEmpty else { return }
+        let visible = Set(surfaces.compactMap { info -> CGWindowID? in
+            guard info[kCGWindowIsOnscreen as String] as? Bool == true else { return nil }
+            return (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value
+        })
+        for (owner, title) in inactiveTabs {
+            let matches = windows.values.filter {
+                !tabOwners.contains($0.id) && !visible.contains($0.id)
+                    && $0.bounds == owner.bounds && $0.title == title
+            }
+            // Ambiguous matches may include an independent Finder window.
+            let tabCount = inactiveTabs.filter { $0.owner.bounds == owner.bounds && $0.title == title }.count
+            if matches.count == tabCount {
+                for match in matches { windows.removeValue(forKey: match.id) }
+            }
         }
     }
 
